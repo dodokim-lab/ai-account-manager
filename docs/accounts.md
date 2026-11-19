@@ -57,7 +57,7 @@ acm rm cx2                       # removes it from the list, keeps the folder an
 
 An extra account folder keeps real files only for what must differ per account.
 
-- `auth.json` is the login data.
+- `auth.json` is the login data. `auth.json.lock` and `auth.lock` are empty lock files Codex leaves next to it in each folder.[9]
 - `app-server-daemon` and `app-server-control` belong to the app server daemon started on that account. If they were shared, a session on another account would attach to that daemon and run as that account.
 - `models_cache.json` is kept separate because the available models differ by plan.
 - `installation_id`, `log`, `cache`, `tmp`, and `.tmp` are traces of that account's runs.
@@ -89,3 +89,5 @@ acm does not read `auth.json`. It only checks that the file exists. It gets the 
 [7] 2026-11-03, codex-cli 0.165.0. Trust state was read with the app-server's `hooks/list`. On cx2 both hooks were untrusted. In a temp folder, writing the `~/.codex` hash under a different path key made them trusted. Changing the hook command turned them to modified.
 
 [8] 2026-11-03, codex-cli 0.166.0. On cx2 left without sessions, `codex plugin list` failed with `token_expired`. Then the app-server poll of `acm poll --force` succeeded. After that, the same `codex plugin list` passed.
+
+[9] 2026-11-19, codex-cli 0.169.0. `~/.codex` and `~/.codex-cx2` each held their own zero-byte `auth.json.lock` and `auth.lock`. In both folders `auth.json.lock` had the same modification time as that folder's `auth.json`. While these names were treated as shared, every `acm codex` on cx2 reported them as real files that should be links.
