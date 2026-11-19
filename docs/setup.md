@@ -69,7 +69,7 @@ The first time you click "New Session…", macOS asks whether ACM may control iT
 
 When a VS Code-based extension calls acm through `claudeProcessWrapper`, it passes the path of its bundled claude as an argument.[1] If the first argument is a claude executable inside an `anthropic.claude-code-<version>` extension folder, acm picks an account and starts that claude. Subcommands such as `auth` or `--version` pass through without an account pick. acm does not run executables outside the extension folder, because such a path may be a prompt argument, as in `claude ./claude-setup.sh`. This design assumes the path comes as the first argument. It is unverified with the real extension.
 
-The shell function and the IDE extensions send claude through acm, so if acm fails, claude does not start either. For this reason, when acm hits an unexpected error while picking an account, it skips the pick, starts claude as is, and reports the error in one line. If no account is signed in, it starts on the first account so Claude Code shows its login screen. If the extension also passes `--append-system-prompt` or `--disallowedTools`, acm appends its session rules after those values, so the extension's values are kept. Claude Desktop does not follow `CLAUDE_CONFIG_DIR`, so it cannot go through acm.
+The shell function and the IDE extensions send claude through acm, so if acm fails, claude does not start either. For this reason, when acm hits an unexpected error while picking an account, it skips the pick, starts claude as is, and reports the error in one line. A terminal whose folder was deleted, such as one left open on a removed worktree, is not handled that way. Claude Code does not start a session there, so acm says the folder is gone and stops before picking an account.[2] If no account is signed in, it starts on the first account so Claude Code shows its login screen. If the extension also passes `--append-system-prompt` or `--disallowedTools`, acm appends its session rules after those values, so the extension's values are kept. Claude Desktop does not follow `CLAUDE_CONFIG_DIR`, so it cannot go through acm.
 
 ## How do I upgrade acm to a new version?
 
@@ -80,3 +80,5 @@ When you upgrade from 0.2.0 to 0.3.0, Claude account ids stay `acc1` and `acc2`,
 ## Footnotes
 
 [1] The Extension settings table in the Claude Code VS Code docs. "Executable used to launch the Claude process. The bundled binary path is passed as an argument when present." https://code.claude.com/docs/en/vs-code
+
+[2] 2026-11-19, Claude Code 2.1.326. In a deleted folder, an interactive `claude` and `claude -p` both ended with "The current directory no longer exists (it was deleted or moved). Start Claude Code from an existing directory." `claude --version` still answered. Before this check, acm failed while reading the folder's project settings and reported an error while picking an account, pointing at `acm doctor`.
