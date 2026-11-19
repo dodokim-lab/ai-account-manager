@@ -1970,6 +1970,23 @@ class Codex(AcmCase):
         self.assertTrue(parked[0].startswith("state_5.sqlite."))
         self.assertFalse(os.path.lexists(os.path.join(old["dir"], "state_5.sqlite-wal")))
 
+    def test_login_lock_files_stay_per_account(self):
+        locks = ("auth.json.lock", "auth.lock")
+        for name in locks:
+            open(os.path.join(self.root, name), "w").close()
+        acc = {"tool": "codex", "dir": os.path.join(self.home, ".codex-cx2")}
+        self.assertEqual(self.acm.sync_codex_links("cx2", acc), [])
+        for name in locks:
+            self.assertFalse(os.path.lexists(os.path.join(acc["dir"], name)), name)
+        # Codex makes its own lock files in the account folder. They are not reported, and --fix leaves them in place
+        for name in locks:
+            open(os.path.join(acc["dir"], name), "w").close()
+        self.assertEqual(self.acm.sync_codex_links("cx2", acc), [])
+        self.assertEqual(self.acm.sync_codex_links("cx2", acc, fix=True), [])
+        for name in locks:
+            self.assertFalse(os.path.islink(os.path.join(acc["dir"], name)), name)
+        self.assertFalse(os.path.lexists(os.path.join(acc["dir"], ".acm-drift")))
+
     def test_account_folder_is_made_even_without_root(self):
         shutil.rmtree(self.root)
         acc = {"tool": "codex", "dir": os.path.join(self.home, ".codex-new")}

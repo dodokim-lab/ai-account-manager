@@ -90,6 +90,9 @@ TOOL_ID_PREFIX = {"claude": "cl", "codex": "cx"}
 CODEX_ROOT = os.path.join(HOME, ".codex")
 CODEX_PER_ACCOUNT = {
     "auth.json",
+    # Empty lock files Codex leaves next to auth.json in every CODEX_HOME. Each one guards that folder's login
+    "auth.json.lock",
+    "auth.lock",
     "app-server-daemon",
     "app-server-control",
     "models_cache.json",  # available models differ by plan
