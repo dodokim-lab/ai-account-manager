@@ -1782,6 +1782,33 @@ class Resilience(AcmCase):
         self.assertEqual(calls[0], ("execv", "/x/claude", ["/x/claude", "-c"]))
         self.assertEqual(calls[1][2][1:], ["-p", "hi"])
 
+    def test_launch_in_deleted_folder_says_so(self):
+        gone = os.path.join(self.tmp, "gone")
+        os.makedirs(gone)
+        os.chdir(gone)
+        os.rmdir(gone)
+        # Guessing the model skips project settings instead of failing
+        self.acm.session_model([])
+        calls = []
+        real_execv, real_execvp, real_execvpe = os.execv, os.execvp, os.execvpe
+        os.execv = lambda path, args: calls.append(args)
+        os.execvp = lambda path, args: calls.append(args)
+        os.execvpe = lambda path, args, env: calls.append(args)
+        err = io.StringIO()
+        try:
+            for argv in ([], ["-p", "hi"], ["-a", "cl1", "--resume", "abc"]):
+                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                    self.acm.safe_launch(argv)
+            self.assertEqual(calls, [])
+            # A subcommand that needs no folder still reaches claude, without the fallback notice
+            with contextlib.redirect_stderr(err):
+                self.acm.safe_launch(["--version"])
+        finally:
+            os.execv, os.execvp, os.execvpe = real_execv, real_execvp, real_execvpe
+        self.assertEqual(calls, [["claude", "--version"]])
+        self.assertEqual(err.getvalue().count("The current folder no longer exists"), 3)
+        self.assertNotIn("acm doctor", err.getvalue())
+
 
 def free_limits(reset=2000000000, allowed=False):
     snap = {"limitId": "codex", "limitName": None, "primary": {"usedPercent": 100, "windowDurationMins": 43200,

@@ -1398,9 +1398,13 @@ def session_model(argv, cwd=None):
             return a.split("=", 1)[1]
     if os.environ.get("ANTHROPIC_MODEL"):
         return os.environ["ANTHROPIC_MODEL"]
-    cwd = cwd or os.getcwd()
-    for path in (os.path.join(cwd, ".claude", "settings.local.json"), os.path.join(cwd, ".claude", "settings.json"),
-                 os.path.join(SHARED, "settings.json")):
+    try:
+        cwd = cwd or os.getcwd()
+    except OSError:
+        # The folder this terminal sits in was deleted, so there are no project settings to read
+        cwd = None
+    project = [os.path.join(cwd, ".claude", name) for name in ("settings.local.json", "settings.json")] if cwd else []
+    for path in project + [os.path.join(SHARED, "settings.json")]:
         model = settings_model(path)
         if model:
             return model
@@ -4549,6 +4553,15 @@ def bundled_claude(arg):
     return os.path.isfile(arg) and os.access(arg, os.X_OK)
 
 
+def cwd_gone():
+    """Whether the folder this process sits in no longer exists."""
+    try:
+        os.getcwd()
+    except OSError:
+        return True
+    return False
+
+
 def launch(data, argv, binary=None, reason=None, tool=None):
     """Pick an account and start claude or codex. binary is the bundled claude path the IDE extension passed, else the claude in PATH.
     reason is the reason shown when -a sets the account. Without tool, uses the tool of the account set with -a, else Claude."""
@@ -4571,6 +4584,10 @@ def launch(data, argv, binary=None, reason=None, tool=None):
         tool = own
     if tool == "codex":
         return launch_codex(data, argv, forced, mode, reason)
+    # A terminal can outlive its folder, as when a worktree is removed under it. claude does not start a session there, so say so
+    # here instead of picking an account first. Subcommands such as --version need no folder and go on
+    if not (argv[:1] and argv[0] in PASSTHROUGH) and cwd_gone():
+        die("The current folder no longer exists (it was deleted or moved). Move to an existing folder with cd and run again")
     model = session_model(argv)
     if not forced and mode == "usage":
         remember_emails(data)
