@@ -2025,10 +2025,31 @@ def sync_codex_links(name, acc, fix=False):
 
 
 # One hook trust table in config.toml: a header line starting at column 0, and the lines up to the next header.
-# An indented header also counts as the start of the next table
-HOOK_STATE_RE = re.compile(r'^\[hooks\.state\."([^"\n]+)"\][ \t]*\n((?:(?![ \t]*\[)[^\n]*\n)*)', re.M)
+# An indented header also counts as the start of the next table. The key is a basic string (group 1) or a literal one (group 2).
+# Windows paths hold backslashes, which a basic string escapes
+HOOK_STATE_RE = re.compile(r'^\[hooks\.state\.(?:"((?:[^"\\\n]|\\.)+)"|\'([^\'\n]+)\')\][ \t]*\n((?:(?![ \t]*\[)[^\n]*\n)*)', re.M)
 # Only single-line key = value lines are copied. Copying a multi-line value or a table by mistake would break config.toml
 HOOK_STATE_LINE_RE = re.compile(r'^[A-Za-z0-9_-]+[ \t]*=[ \t]*("[^"\\\n]*"|true|false|-?[0-9]+)[ \t]*$')
+
+
+def toml_escape(text):
+    """text inside a TOML basic string."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def toml_unescape(text):
+    """The value of a TOML basic string's inside. None if it has an escape other than \\\\ and \\", which a path does not need."""
+    out, i = [], 0
+    while i < len(text):
+        if text[i] != "\\":
+            out.append(text[i])
+        elif text[i + 1:i + 2] in ("\\", '"'):
+            out.append(text[i + 1])
+            i += 1
+        else:
+            return None
+        i += 1
+    return "".join(out)
 
 
 def mirror_hook_trust(acc):
@@ -2060,16 +2081,17 @@ def mirror_hook_trust(acc):
     acc_prefix = os.path.join(d, "hooks.json") + ":"
     add = []
     for m in HOOK_STATE_RE.finditer(src):
-        key = m.group(1)
-        lines = [ln.strip() for ln in m.group(2).splitlines()]
+        key = toml_unescape(m.group(1)) if m.group(1) is not None else m.group(2)
+        lines = [ln.strip() for ln in m.group(3).splitlines()]
         lines = [ln for ln in lines if ln and not ln.startswith("#")]
-        if not key.startswith(root_prefix) or not lines:
+        if key is None or not key.startswith(root_prefix) or not lines:
             continue
         if not all(HOOK_STATE_LINE_RE.match(ln) for ln in lines) or not any(ln.startswith("trusted_hash") for ln in lines):
             continue
         mine = acc_prefix + key[len(root_prefix):]
-        if f'"{mine}"' not in src:
-            add.append(f'[hooks.state."{mine}"]\n' + "\n".join(lines) + "\n")
+        # Any record of the account counts, written either way
+        if f'"{toml_escape(mine)}"' not in src and f"'{mine}'" not in src:
+            add.append(f'[hooks.state."{toml_escape(mine)}"]\n' + "\n".join(lines) + "\n")
     if not add:
         return False
     new = src + "".join("\n" + block for block in add)

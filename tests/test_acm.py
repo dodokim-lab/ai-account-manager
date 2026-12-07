@@ -50,6 +50,11 @@ def seoul(*args):
     return datetime(*args, tzinfo=SEOUL).timestamp()
 
 
+def q(path):
+    """path inside a TOML basic string. Windows paths hold backslashes, which TOML escapes."""
+    return path.replace("\\", "\\\\")
+
+
 def write_command(bindir, name, source):
     """Put a fake command written in Python into bindir. POSIX runs it through a shebang line.
     Windows finds commands by extension, so a .cmd file there runs the .py file next to it."""
@@ -2097,15 +2102,15 @@ class Codex(AcmCase):
         conf = os.path.join(self.root, "config.toml")
         with open(conf, "w") as f:
             f.write('[tui]\nx = true\n\n[hooks.state]\n\n'
-                    f'[hooks.state."{root_hooks}:session_start:0:0"]\ntrusted_hash = "sha256:aa"\nenabled = true\n\n'
-                    f'[hooks.state."{root_hooks}:session_end:0:0"]\ntrusted_hash = "sha256:bb"\n'
+                    f'[hooks.state."{q(root_hooks)}:session_start:0:0"]\ntrusted_hash = "sha256:aa"\nenabled = true\n\n'
+                    f'[hooks.state."{q(root_hooks)}:session_end:0:0"]\ntrusted_hash = "sha256:bb"\n'
                     '[projects."/work"]\ntrust_level = "trusted"')
         os.chmod(conf, 0o600)
         cx2 = {"tool": "codex", "dir": os.path.join(self.home, ".codex-cx2")}
         cx3 = {"tool": "codex", "dir": os.path.join(self.home, ".codex-cx3")}
         mine3 = os.path.join(cx3["dir"], "hooks.json")
         with open(conf, "a") as f:
-            f.write(f'\n[hooks.state."{mine3}:session_start:0:0"]\ntrusted_hash = "sha256:old"\n')
+            f.write(f'\n[hooks.state."{q(mine3)}:session_start:0:0"]\ntrusted_hash = "sha256:old"\n')
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(self.acm.sync_codex_links("cx2", cx2), [])
             self.acm.sync_codex_links("cx3", cx3)
@@ -2113,13 +2118,14 @@ class Codex(AcmCase):
         with open(conf) as f:
             text = f.read()
         mine2 = os.path.join(cx2["dir"], "hooks.json")
-        self.assertIn(f'[hooks.state."{mine2}:session_start:0:0"]\ntrusted_hash = "sha256:aa"\nenabled = true\n', text)
-        self.assertIn(f'[hooks.state."{mine2}:session_end:0:0"]\ntrusted_hash = "sha256:bb"\n', text)
+        self.assertIn(f'[hooks.state."{q(mine2)}:session_start:0:0"]\ntrusted_hash = "sha256:aa"\nenabled = true\n', text)
+        self.assertIn(f'[hooks.state."{q(mine2)}:session_end:0:0"]\ntrusted_hash = "sha256:bb"\n', text)
         # Existing account records stay as they are even with a different hash. Only missing ones are added
-        self.assertEqual(text.count(f'"{mine3}:session_start:0:0"'), 1)
+        self.assertEqual(text.count(f'"{q(mine3)}:session_start:0:0"'), 1)
         self.assertIn('trusted_hash = "sha256:old"', text)
-        self.assertIn(f'[hooks.state."{mine3}:session_end:0:0"]', text)
-        self.assertEqual(stat.S_IMODE(os.stat(conf).st_mode), 0o600)
+        self.assertIn(f'[hooks.state."{q(mine3)}:session_end:0:0"]', text)
+        if not WINDOWS:
+            self.assertEqual(stat.S_IMODE(os.stat(conf).st_mode), 0o600)
         self.assertTrue(self.acm.is_link(os.path.join(cx2["dir"], "config.toml")))
         self.assertFalse(self.acm.mirror_hook_trust(cx2))
         # If config.toml is kept per account, nothing is written to the root file
@@ -2142,11 +2148,11 @@ class Codex(AcmCase):
         os.symlink(real_conf, conf)
         # An indented next table, a record with a multi-line value, a record without a hash, and a last record that ends without a newline
         with open(real_conf, "w") as f:
-            f.write(f'[hooks.state."{root_hooks}:a:0:0"]\ntrusted_hash = "sha256:aa"\n\n'
+            f.write(f'[hooks.state."{q(root_hooks)}:a:0:0"]\ntrusted_hash = "sha256:aa"\n\n'
                     '  [projects."/work"]\n  trust_level = "trusted"\n\n'
-                    f'[hooks.state."{root_hooks}:b:0:0"]\ntrusted_hash = "sha256:bb"\nextra = [\n  1,\n]\n\n'
-                    f'[hooks.state."{root_hooks}:c:0:0"]\nenabled = false\n\n'
-                    f'[hooks.state."{root_hooks}:d:0:0"]\nenabled = true\ntrusted_hash = "sha256:dd"')
+                    f'[hooks.state."{q(root_hooks)}:b:0:0"]\ntrusted_hash = "sha256:bb"\nextra = [\n  1,\n]\n\n'
+                    f'[hooks.state."{q(root_hooks)}:c:0:0"]\nenabled = false\n\n'
+                    f'[hooks.state."{q(root_hooks)}:d:0:0"]\nenabled = true\ntrusted_hash = "sha256:dd"')
         cx2 = {"tool": "codex", "dir": os.path.join(self.home, ".codex-cx2")}
         open(os.path.join(self.root, ".acm-config.1.toml"), "w").close()
         with contextlib.redirect_stderr(io.StringIO()):
@@ -2158,10 +2164,10 @@ class Codex(AcmCase):
             text = f.read()
         mine = os.path.join(cx2["dir"], "hooks.json")
         self.assertEqual(text.count('[projects."/work"]'), 1)
-        self.assertIn(f'[hooks.state."{mine}:a:0:0"]\ntrusted_hash = "sha256:aa"\n', text)
-        self.assertNotIn(f'"{mine}:b:0:0"', text)
-        self.assertNotIn(f'"{mine}:c:0:0"', text)
-        self.assertIn(f'[hooks.state."{mine}:d:0:0"]\nenabled = true\ntrusted_hash = "sha256:dd"\n', text)
+        self.assertIn(f'[hooks.state."{q(mine)}:a:0:0"]\ntrusted_hash = "sha256:aa"\n', text)
+        self.assertNotIn(f'"{q(mine)}:b:0:0"', text)
+        self.assertNotIn(f'"{q(mine)}:c:0:0"', text)
+        self.assertIn(f'[hooks.state."{q(mine)}:d:0:0"]\nenabled = true\ntrusted_hash = "sha256:dd"\n', text)
         self.assertIn('trusted_hash = "sha256:dd"\n\n[hooks.state', text)
         try:
             import tomllib
@@ -2169,6 +2175,29 @@ class Codex(AcmCase):
             return
         with open(real_conf, "rb") as f:
             self.assertIn(f"{mine}:d:0:0", tomllib.load(f)["hooks"]["state"])
+
+    def test_hook_trust_mirror_reads_literal_keys_and_writes_escaped_ones(self):
+        # Paths on Windows hold backslashes. A literal string keeps them as they are, and a basic string escapes them
+        root_hooks = os.path.join(self.root, "hooks.json")
+        conf = os.path.join(self.root, "config.toml")
+        with open(conf, "w") as f:
+            f.write(f"[hooks.state.'{root_hooks}:a:0:0']\ntrusted_hash = \"sha256:aa\"\n")
+        cx2 = {"tool": "codex", "dir": os.path.join(self.home, "odd\\dir", ".codex-cx2")}
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.acm.sync_codex_links("cx2", cx2)
+        mine = os.path.join(cx2["dir"], "hooks.json")
+        with open(conf) as f:
+            text = f.read()
+        self.assertIn(f'[hooks.state."{q(mine)}:a:0:0"]', text)
+        self.assertFalse(self.acm.mirror_hook_trust(cx2))
+        self.assertEqual(self.acm.toml_unescape(q(mine)), mine)
+        self.assertIsNone(self.acm.toml_unescape("a\\u0041"))
+        try:
+            import tomllib
+        except ImportError:
+            return
+        with open(conf, "rb") as f:
+            self.assertIn(f"{mine}:a:0:0", tomllib.load(f)["hooks"]["state"])
 
     def test_status_waits_only_for_first_poll_after_login(self):
         data = self.codex_accounts()
