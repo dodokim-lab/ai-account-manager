@@ -111,10 +111,11 @@ These features are off on native Windows. `acm setup` says so for each one inste
 6. File links without Developer Mode. Either ask for Developer Mode in setup, or change the layout so only folders are linked.
 7. Check that `CLAUDE_CONFIG_DIR` and `CODEX_HOME` keep each account's sign-in separate on Windows, and that `claude -p /usage` and `codex app-server` answer the same way there.
 8. Where Claude Code keeps temp files on Windows, before the publisher guard can run there. `CLAUDE_TMP` is unset on Windows, so the guard would allow no scratchpad reads.
+9. How Codex writes hook trust keys in `config.toml` on Windows. The paths hold backslashes, so a key is either an escaped basic string or a literal string. acm reads both and writes escaped basic strings, which TOML allows, but only test files have been checked.
 
 ### How it is tested
 
-The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time.
+The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time. The first full run passed with 85 of 179 tests skipped.[3]
 
 The last step is an end-to-end test on a real Windows machine, the Linux one without the publisher session.
 
@@ -128,3 +129,5 @@ The last step is an end-to-end test on a real Windows machine, the Linux one wit
 [1] anthropics/claude-code issue #30031 and its comments. It was still open as of the 2026-10-27 comment. https://github.com/anthropics/claude-code/issues/30031
 
 [2] 2026-11-04, Docker image `python:3.9-slim` (Debian) on aarch64 with procps, jq, git, and tmux added. Claude Code itself was not installed, so the session and IDE checks used fake commands and folders.
+
+[3] 2026-12-07, GitHub Actions `windows-latest` with Python 3.12.10, commit ec799fc. The first run found that the Codex hook trust mirror put Windows paths into TOML strings without escaping them, which ec799fc fixed.
