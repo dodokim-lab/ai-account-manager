@@ -4903,11 +4903,7 @@ def undo_vscode(saved):
         del originals[path]
 
 
-def setup_undo():
-    """Revert the rc lines and IDE settings setup added. Accounts and publisher settings stay as they are."""
-    if WINDOWS:
-        undo_powershell()
-        return
+def undo_rc():
     rc = shell_rc()
     text = read_text(rc)
     new = text
@@ -4918,6 +4914,14 @@ def setup_undo():
         with open(rc, "w") as f:
             f.write(new)
         print(f"Removed the lines acm added from {rc.replace(HOME, '~')}")
+
+
+def setup_undo():
+    """Revert the rc lines and IDE settings setup added. Accounts and publisher settings stay as they are."""
+    if WINDOWS:
+        undo_powershell()
+    else:
+        undo_rc()
     saved = read_json(SETUP_FILE) or {}
     undo_resume_hook()
     # VS Code family editors do not overwrite settings.json while running, so revert them first

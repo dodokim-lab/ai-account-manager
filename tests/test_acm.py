@@ -526,14 +526,23 @@ class Poll(AcmCase):
         """Fake claude that answers /usage with usage_text and records token refresh requests in calls."""
         bindir = os.path.join(self.tmp, "bin")
         self.calls = os.path.join(self.tmp, "calls")
+        os.makedirs(self.calls)
+        # One file per call. Appends from two processes can mix on Windows, where append is not atomic
         write_command(bindir, "claude", f"""import json, os, sys
 arg = sys.argv[2] if len(sys.argv) > 2 else ""
-with open({self.calls!r}, "a") as f:
+with open(os.path.join({self.calls!r}, str(os.getpid())), "w") as f:
     f.write(" ".join((os.environ.get("CLAUDE_CONFIG_DIR", ""), os.environ.get("ACM_ROLE", ""), arg)) + "\\n")
 if arg == "/usage":
     sys.stdout.write(json.dumps({{"result": {usage_text!r}}}))
 """)
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
+
+    def call_lines(self):
+        lines = []
+        for name in os.listdir(self.calls):
+            with open(os.path.join(self.calls, name)) as f:
+                lines += f.read().split("\n")
+        return lines
 
     def test_poll_reads_usage_through_claude(self):
         self.fake_claude(ULTRA_TEXT)
@@ -544,9 +553,7 @@ if arg == "/usage":
         self.assertEqual(u["seven"] if u["seven_reset"] else 3.0, 3.0)
         self.assertEqual([s["short"] for s in u["scoped"]], ["Fable"])
         self.assertEqual(u["source"], "/usage")
-        with open(self.calls) as f:
-            lines = f.read().split("\n")
-        self.assertIn(f"{os.path.join(self.home, '.claude-cl2')} poll /usage", lines)
+        self.assertIn(f"{os.path.join(self.home, '.claude-cl2')} poll /usage", self.call_lines())
         # Not claimed again until the next poll
         self.assertEqual(self.acm.run_poll(data), [])
 
@@ -559,9 +566,13 @@ if arg == "/usage":
         self.acm.run_poll(data, force=True)
         state = self.acm.read_json(os.path.join(self.acm.POLL_DIR, "cl1.json"))
         self.assertIn("auth login", state["note"])
-        time.sleep(0.5)
-        with open(self.calls) as f:
-            self.assertEqual(sum(1 for line in f if "token-refresh" in line), 1)
+        # The refresh runs in the background, so wait for it
+        for _ in range(50):
+            if any("token-refresh" in line for line in self.call_lines()):
+                break
+            time.sleep(0.1)
+        time.sleep(0.3)
+        self.assertEqual(sum(1 for line in self.call_lines() if "token-refresh" in line), 1)
 
     def test_rate_limit_backs_off_without_refresh(self):
         self.fake_claude("Failed to load usage data: Request failed with status code 429")
