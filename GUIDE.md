@@ -4,7 +4,7 @@ This guide covers installing and using acm, one feature per section, so read onl
 
 ## Install
 
-acm runs on macOS and Linux. Linux support is new: install, setup, IDE settings, and session tracking were tested in a Debian container, but not yet with real signed-in accounts. Windows is planned in [Platform support plan](docs/platforms.md). Install these tools first.
+acm runs on macOS and Linux. Linux support is new: install, setup, IDE settings, and session tracking were tested in a Debian container, but not yet with real signed-in accounts. Native Windows has its base in the code but cannot be installed yet. [Platform support plan](docs/platforms.md) lists what is there and what is left. Install these tools first.
 
 | Tool | Needed |
 |---|---|

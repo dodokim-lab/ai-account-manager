@@ -1,6 +1,6 @@
 # Platform support plan
 
-This doc plans support for Linux, Claude Desktop, and Windows, in that order. For each one it lists what has to change, how to test it, and when it counts as done. Linux support is in the code and passes in a container, but has not been tried with real signed-in accounts. Claude Desktop and Windows have not started. The code locations below were taken from `bin/acm`, `bin/acm-statusline`, and `install.sh` on 2026-11-03.
+This doc plans support for Linux, Claude Desktop, and Windows, in that order. For each one it lists what has to change, how to test it, and when it counts as done. Linux support is in the code and passes in a container, but has not been tried with real signed-in accounts. Native Windows has its base in the code and is checked only in CI, without install or the shell function yet. Claude Desktop has not started. The code locations below were taken from `bin/acm`, `bin/acm-statusline`, and `install.sh` on 2026-11-03, and the Windows ones on 2026-12-07.
 
 ## The order follows cost and what blocks each step
 
@@ -58,7 +58,7 @@ The Code tab of Claude Desktop runs Claude Code sessions, but reports say it ign
 1. Read issue #30031 and the Claude Desktop release notes for news on config folders or multiple accounts.
 2. Start Claude Desktop with `CLAUDE_CONFIG_DIR` set, for example with `open --env CLAUDE_CONFIG_DIR=$HOME/.claude-cl2 -a Claude`. Start a session in the Code tab and see which account and which `projects` folder it uses.
 
-If neither shows a change, record the date and the Desktop version here and move on to Windows. On 2026-11-04, issue #30031 was still open with no comment after 2026-10-27, so the relaunch test was skipped and this step stays blocked. Windows work will be done later on a Windows machine, so Linux is the only platform being worked on for now.
+If neither shows a change, record the date and the Desktop version here and move on to Windows. On 2026-11-04, issue #30031 was still open with no comment after 2026-10-27, so the relaunch test was skipped and this step stays blocked. Windows went ahead on 2026-12-07 without waiting for it.
 
 ### If the Code tab follows the variable
 
@@ -77,28 +77,46 @@ A session started with `acm desktop` runs on the picked account, shares `~/.clau
 
 Inside WSL 2, Claude Code and Codex are Linux programs, so the Linux step already covers them. The only Windows-specific work there is the editor case. VS Code with the WSL extension keeps settings in `~/.vscode-server`, and JetBrains IDEs on Windows keep settings on the Windows side. Setup should report these as remaining steps instead of guessing.
 
-### Native Windows needs a new version of five parts
+### Native Windows has its base and lacks the parts around it
 
-| Part | Today | Windows plan |
+The base is what every command runs on: locks, starting claude and codex, background children, the shared folder, and finding sessions. With it, `acm status`, `acm add`, `acm sync`, `acm poll`, `acm claude`, and `acm codex` can run in PowerShell. The parts that connect acm to the terminal, editors, and Claude Code settings are not there yet, so acm does not install itself on Windows.
+
+| Part | macOS and Linux | Native Windows now |
 |---|---|---|
-| Shared folder | 18 places create or read symbolic links from account folders to `~/.claude` and `~/.acm/shared` | Use directory junctions for folders, which need no admin rights. For single files, check whether Developer Mode symbolic links are acceptable, or change the layout so only folders are linked |
-| Session lookup | `ps`, `lsof`, `sysctl`, and `/proc` read other processes' environment and working folder | Reading another process's environment on Windows needs `NtQueryInformationProcess` and `ReadProcessMemory` through `ctypes`. This is fragile, so first try recording the pid and account when acm starts a session, and only check that the pid is alive. Sessions started without acm then show with an unknown account |
-| Statusline wrapper | `bin/acm-statusline` is a `/bin/sh` script that needs `jq` | Move it into Python as `acm statusline`, so one wrapper runs everywhere. This also drops the `jq` requirement on macOS and Linux. Measure the startup time first, because the statusline runs often |
-| Shell function | `acm shell-init` writes a zsh and bash function | Write a PowerShell function and add it to `$PROFILE`. cmd is not supported |
-| Publisher session | Runs claude inside a detached tmux session | Windows has no tmux. Leave artifact collection off on native Windows at first, and point users who need it to WSL 2 |
+| File locks | `fcntl.flock` | `msvcrt.locking`, tried again until it holds, so it waits like `flock` |
+| Starting claude and codex | exec replaces acm with the tool | acm runs the tool as a child in the same console, leaves Ctrl+C to it, and exits with its exit code. `os.exec*` on Windows starts the tool and ends acm at once, so the shell takes the console back while the tool still runs |
+| Background children | Their own session, and `stop_group` signals the whole group | A new process group with no console window. `taskkill /T` ends the tree |
+| Shared folder | Symbolic links | Folders are linked with junctions, which need no admin rights. Files still need symbolic links, which Windows allows only with Developer Mode on or in an admin shell. Without that, each file shows as a problem at launch and in `acm sync`, and the account keeps working with its own copy missing |
+| Session lookup | `ps`, the environment from `sysctl` or `/proc`, the working folder from `lsof` or `/proc` | A kernel32 snapshot gives pid, parent, and name, and `GetProcessTimes` the running time. Reading another process's environment would mean reading its memory, so the account comes from the acm run recorded in `~/.acm/run` above the session. A session started without acm shows with no account, and no working folder is shown. claude and codex that acm starts from Python without a record, such as polls, are not counted as sessions |
+| Text encoding | UTF-8 | acm runs itself again in Python's UTF-8 mode. Otherwise Python reads and writes text in the system code page, which garbles labels and the tools' output |
+| Saving JSON | `os.replace` | Tried again for up to a second while another process has the file open, since Windows refuses to replace it then |
 
-Smaller changes:
+These features are off on native Windows. `acm setup` says so for each one instead of listing it as a step left:
 
-- `os.getuid` is used in four places. Two keep only this user's processes, one builds Claude Code's temp folder path `/tmp/claude-<uid>`, and one checks who owns a folder. Windows has no uid, so each needs its own answer: skip the process filter, find where Claude Code keeps temp files on Windows, and check the owner through the file's security info.
-- `fcntl` is used in four places for file locks and in one for `F_GETPATH`. Use `msvcrt.locking` and `GetFinalPathNameByHandleW` instead.
-- `install.sh` needs an `install.ps1` counterpart. State stays in `%USERPROFILE%\.acm`, and account folders stay as `%USERPROFILE%\.claude-<id>`.
-- IDE settings live in `%APPDATA%\JetBrains` and `%APPDATA%\Code\User`.
-- Check that `CLAUDE_CONFIG_DIR` and `CODEX_HOME` keep each account's sign-in separate on Windows, and that `claude -p /usage` and `codex app-server` behave the same there.
-- No menu bar or tray app. `acm status` covers it.
+- The shell function. Start sessions with `acm claude` and `acm codex`.
+- The statusline wrapper, a POSIX shell script. Usage comes from polling `/usage` only, so it updates later than on macOS.
+- IDE plugins.
+- The publisher session, which runs in tmux. Use WSL 2 to collect artifacts.
+- Moving a session at its limit, which needs a terminal and POSIX signals. `acm resume` continues the session on another account.
+- Antigravity usage. A signed-out agy opens its sign-in page, and what stops that during a background poll is a shell script.
+- `acm upgrade`, which runs `install.sh`.
 
-### How to test
+### What is left for native Windows
 
-Add a `windows-latest` job to CI that runs the unit tests. Then, on a real Windows machine, repeat the Linux end-to-end test without the publisher session.
+1. `install.ps1`, which copies `bin/acm` and adds an `acm.cmd` that runs it with `python -X utf8`. Until then, run `python bin\acm` from the repository.
+2. A PowerShell function in `$PROFILE` that sends `claude` and `codex` through acm. cmd is not supported.
+3. The statusline wrapper moved into Python as `acm statusline`, so one wrapper runs everywhere and `jq` is no longer needed. Measure its start time first, because the statusline runs often.
+4. Whether sessions are found when claude or codex is installed through npm. The snapshot looks for `claude.exe` and `codex.exe`, and an npm install may run as `node.exe` behind a `.cmd` file.
+5. Arguments passed through a `.cmd` file such as npm's `codex.cmd` go through cmd.exe, which reads characters like `&` and `%` itself. Check whether a prompt with them reaches codex unchanged.
+6. File links without Developer Mode. Either ask for Developer Mode in setup, or change the layout so only folders are linked.
+7. Check that `CLAUDE_CONFIG_DIR` and `CODEX_HOME` keep each account's sign-in separate on Windows, and that `claude -p /usage` and `codex app-server` answer the same way there.
+8. Where Claude Code keeps temp files on Windows, before the publisher guard can run there. `CLAUDE_TMP` is unset on Windows, so the guard would allow no scratchpad reads.
+
+### How it is tested
+
+The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time.
+
+The last step is an end-to-end test on a real Windows machine, the Linux one without the publisher session.
 
 ### Done when
 
