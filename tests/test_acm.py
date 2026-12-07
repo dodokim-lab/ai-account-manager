@@ -207,14 +207,22 @@ class AccountUsage(AcmCase):
         self.assertEqual([(s["short"], s["pct"]) for s in u["scoped"]], [("Fable", 50.0)])
 
 
-@posix_only
 class StatuslineWrapper(AcmCase):
+    """bin/acm-statusline, the POSIX shell wrapper. StatuslinePython runs the same tests against acm statusline."""
+    WRAPPER = ["sh", STATUSLINE]
+
+    def setUp(self):
+        super().setUp()
+        if WINDOWS:
+            self.skipTest("needs POSIX")
+        if not shutil.which("jq"):
+            self.skipTest("jq is not installed")
+
     def run_statusline(self, payload):
         env = dict(os.environ, ACM_ACCOUNT="cl1", ACM_LABEL="t")
-        subprocess.run(["sh", STATUSLINE], input=json.dumps(payload), text=True, env=env, capture_output=True, check=True)
+        subprocess.run(self.WRAPPER, input=json.dumps(payload), text=True, env=env, capture_output=True, check=True)
         return self.acm.read_json(os.path.join(self.acm.USAGE_DIR, "cl1.json"))
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_keeps_dropped_window_with_its_time(self):
         first = self.run_statusline({"model": {"id": "claude-fable-5-1"}, "rate_limits": {
             "five_hour": {"used_percentage": 40, "resets_at": 1000},
@@ -226,10 +234,9 @@ class StatuslineWrapper(AcmCase):
 
     def tag(self, inner="printf 'x\\n'"):
         env = dict(os.environ, ACM_ACCOUNT="cl1", ACM_LABEL="t")
-        return subprocess.run(["sh", STATUSLINE, inner], input="{}", text=True, env=env, capture_output=True,
+        return subprocess.run([*self.WRAPPER, inner], input="{}", text=True, env=env, capture_output=True,
                               check=True).stdout
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_tag_lists_every_claude_account(self):
         now = int(time.time())
         self.accounts(["cl1", "cl2", "cl3"])
@@ -253,7 +260,6 @@ class StatuslineWrapper(AcmCase):
             f.write("{broken")
         self.assertEqual(self.tag(inner=""), "[t]\n")
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_tag_leaves_out_codex_and_can_be_turned_off(self):
         now = int(time.time())
         data = self.accounts(["cl1", "cl2"])
@@ -279,10 +285,9 @@ class StatuslineWrapper(AcmCase):
         if columns is not None:
             env["COLUMNS"] = str(columns)
         inner = "printf '%s\\n' " + " ".join(shlex.quote(line) for line in lines) if lines else ""
-        return subprocess.run(["sh", STATUSLINE, inner], input="{}", text=True, env=env, capture_output=True,
+        return subprocess.run([*self.WRAPPER, inner], input="{}", text=True, env=env, capture_output=True,
                               check=True).stdout
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_line_wider_than_the_terminal_folds_at_spaces(self):
         # Claude Code shows COLUMNS - 4 columns of a line and cuts the rest. 24 columns leave 20
         line = "one two three four five six seven"
@@ -294,7 +299,6 @@ class StatuslineWrapper(AcmCase):
         self.assertEqual(self.at_width(24, label="long label with many words in it"),
                          "[long label with\nmany words in it]\n")
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_line_that_fits_or_has_no_width_is_left_as_it_is(self):
         line = "one two three four five six seven"
         self.assertEqual(self.at_width(41, line), f"[t] {line}\n")
@@ -303,11 +307,10 @@ class StatuslineWrapper(AcmCase):
             self.assertEqual(self.at_width(columns, line), f"[t] {line}\n")
         # Spaces inside a line that fits are not touched, and neither is a missing newline at the end
         env = dict(os.environ, ACM_ACCOUNT="cl1", ACM_LABEL="t", COLUMNS="80")
-        out = subprocess.run(["sh", STATUSLINE, "printf ' a   b \\nsecond'"], input="{}", text=True, env=env,
+        out = subprocess.run([*self.WRAPPER, "printf ' a   b \\nsecond'"], input="{}", text=True, env=env,
                              capture_output=True, check=True).stdout
         self.assertEqual(out, "[t]  a   b \nsecond")
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_fold_keeps_colors_and_links_open_across_rows(self):
         red, reset = "\033[31m", "\033[0m"
         self.assertEqual(self.at_width(16, f"{red}one two three four{reset} five"),
@@ -320,7 +323,6 @@ class StatuslineWrapper(AcmCase):
         self.assertEqual(self.at_width(16, f"{link}one two three{end} four"),
                          f"[t] {link}one two{end}\n{link}three{end} four\n")
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_fold_takes_the_statusline_padding_off_the_width(self):
         line = "one two three four five"
         self.assertEqual(self.at_width(32, line), f"[t] {line}\n")
@@ -334,21 +336,19 @@ class StatuslineWrapper(AcmCase):
             f.write("{broken")
         self.assertEqual(self.at_width(24, line), f"[t] {line}\n")
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_unknown_account_falls_back_to_config_dir(self):
         # A session started before the accounts were set up again still carries an old id that is not in the list
         self.accounts(["cl1", "cl2"])
         env = dict(os.environ, ACM_ACCOUNT="acc1", ACM_LABEL="t")
         env.pop("CLAUDE_CONFIG_DIR", None)
         payload = json.dumps({"rate_limits": {"seven_day": {"used_percentage": 7, "resets_at": 2000000000}}})
-        subprocess.run(["sh", STATUSLINE], input=payload, text=True, env=env, capture_output=True, check=True)
+        subprocess.run(self.WRAPPER, input=payload, text=True, env=env, capture_output=True, check=True)
         self.assertFalse(os.path.exists(os.path.join(self.acm.USAGE_DIR, "acc1.json")))
         self.assertEqual(self.acm.read_json(os.path.join(self.acm.USAGE_DIR, "cl1.json"))["seven_day"]["used_percentage"], 7)
         env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude-cl2")
-        subprocess.run(["sh", STATUSLINE], input=payload, text=True, env=env, capture_output=True, check=True)
+        subprocess.run(self.WRAPPER, input=payload, text=True, env=env, capture_output=True, check=True)
         self.assertTrue(os.path.exists(os.path.join(self.acm.USAGE_DIR, "cl2.json")))
 
-    @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
     def test_drops_legacy_null_and_ignores_empty_input(self):
         self.statusline("cl1", five_hour=None, seven_day={"used_percentage": 5})
         rec = self.run_statusline({"rate_limits": {"seven_day": {"used_percentage": 6, "resets_at": 5}}})
@@ -596,6 +596,17 @@ class SharedFolders(AcmCase):
         for entry in ("daemon.lock", "daemon.status.json", "daemon.json"):
             self.assertFalse(os.path.lexists(os.path.join(cl2["dir"], entry)), entry)
         self.assertTrue(self.acm.is_link(os.path.join(cl2["dir"], "settings.json")))
+
+
+class StatuslinePython(StatuslineWrapper):
+    """acm statusline, which Windows uses, gives the same output as the shell wrapper. It needs no jq.
+    The original commands in these tests are POSIX, which Git Bash runs on Windows"""
+    WRAPPER = [sys.executable, ACM, "statusline"]
+
+    def setUp(self):
+        AcmCase.setUp(self)
+        if WINDOWS and self.acm.git_bash() is None:
+            self.skipTest("needs Git Bash")
 
 
 @posix_only
@@ -2574,15 +2585,88 @@ class WindowsBranches(AcmCase):
         run = mod.SetupRun("yes")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            for step in (mod.setup_shell, mod.setup_tmux, mod.setup_ide, mod.setup_publisher, mod.setup_resume_hook):
+            for step in (mod.setup_tmux, mod.setup_ide, mod.setup_publisher, mod.setup_resume_hook):
                 step(run)
-            mod.cmd_install_statusline(None, [])
         self.assertEqual(run.todo, [])
-        self.assertIn("PowerShell function", out.getvalue())
         self.assertIn("WSL 2", out.getvalue())
-        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "settings.json")))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             mod.cmd_publisher(self.accounts(["cl1", "cl2"]), ["check"])
+
+    def test_statusline_command_fits_git_bash_or_powershell(self):
+        mod = self.fresh_module()
+        mod.sys = type("S", (), {"executable": "C:\\Program Files\\Py thon\\python.exe"})
+        mod.ACM_BIN = "C:\\Users\\김\\.local\\bin\\acm"
+        inner = "bash 'C:/x/it''s.sh' --a \"b\""
+        for bash in ("C:\\Git\\bin\\bash.exe", None):
+            mod.git_bash = lambda bash=bash: bash
+            bare = mod.statusline_command("")
+            if bash:
+                self.assertEqual(bare, "'C:/Program Files/Py thon/python.exe' -X utf8 'C:/Users/김/.local/bin/acm' statusline")
+            else:
+                self.assertEqual(bare, "& 'C:/Program Files/Py thon/python.exe' -X utf8 'C:/Users/김/.local/bin/acm' statusline")
+            self.assertEqual(mod.statusline_parts(bare), (True, ""))
+            self.assertEqual(mod.statusline_parts(mod.statusline_command(inner)), (True, inner))
+            # A command written for the other shell is still recognized, so install and uninstall can tidy it
+            mod.git_bash = lambda bash=bash: None if bash else "C:\\Git\\bin\\bash.exe"
+            self.assertEqual(mod.statusline_parts(bare + " " + ("'x y'" if bash else "'x y'")), (True, "x y"))
+            self.assertEqual(mod.statusline_parts("C:/other/statusline.sh"), (False, None))
+        mod.git_bash = lambda: None
+        path = os.path.join(self.home, ".claude", "settings.json")
+        with open(path, "w") as f:
+            json.dump({"statusLine": {"type": "command", "command": inner}}, f)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.cmd_install_statusline(None, [])
+            self.assertEqual(mod.read_json(path)["statusLine"]["command"], mod.statusline_command(inner))
+            mod.cmd_uninstall_statusline(None, [])
+        self.assertEqual(mod.read_json(path)["statusLine"]["command"], inner)
+
+    def test_powershell_functions_call_python_directly(self):
+        mod = self.fresh_module()
+        mod.sys = type("S", (), {"executable": "C:\\Py\\python.exe"})
+        mod.ACM_BIN = "C:\\Users\\김$x\\.local\\bin\\acm"
+        text = mod.powershell_init()
+        self.assertTrue(text.isascii())
+        self.assertIn('& "C:\\Py\\python.exe" -X utf8 "C:\\Users\\$([char]0xae40)`$x\\.local\\bin\\acm" claude @args', text)
+        self.assertIn("function global:codex", text)
+        self.assertIn("'--version'", text)
+        self.assertIn("'app-server'", text)
+        self.assertEqual(mod.ps_dq('a"`b'), '"a`"``b"')
+        # A character outside the basic plane takes two [char] codes
+        self.assertEqual(mod.ps_dq("\U0001F600"), '"$([char]0xd83d)$([char]0xde00)"')
+
+    def test_setup_adds_the_profile_lines_once_and_undo_removes_them(self):
+        mod = self.fresh_module()
+        profile = os.path.join(self.home, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")
+        os.makedirs(os.path.dirname(profile))
+        with open(profile, "w") as f:
+            f.write("Set-Alias ll ls")
+        policy = ["Restricted"]
+        mod.ps_profiles = lambda: [("powershell", profile, policy[0])]
+        mod.shutil = type("W", (), {"which": staticmethod(lambda name: "C:\\ps\\" + name + ".exe")})
+        calls = []
+        mod.run_attached = lambda cmd, **kw: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0)
+        os.environ["PATH"] = os.pathsep.join(["/usr/bin", "/bin"])
+        run = mod.SetupRun("yes")
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.setup_shell(run)
+        self.assertEqual(run.todo, [])
+        with open(profile) as f:
+            text = f.read()
+        self.assertTrue(text.startswith("Set-Alias ll ls\n"))
+        self.assertIn(mod.PS_PATH_LINE, text)
+        self.assertIn(mod.PS_FUNC_LINE, text)
+        self.assertIn("Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force", calls[0][-1])
+        policy[0] = "RemoteSigned"
+        run = mod.SetupRun("check")
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.setup_shell(run)
+        self.assertEqual(run.todo, [])
+        with open(profile) as f:
+            self.assertEqual(f.read(), text)
+        with contextlib.redirect_stdout(io.StringIO()):
+            mod.setup_undo()
+        with open(profile) as f:
+            self.assertEqual(f.read(), "Set-Alias ll ls\n")
 
     def test_file_lock_makes_the_other_run_wait(self):
         path = os.path.join(self.home, "lock")

@@ -11,6 +11,7 @@ acm never reads or moves login tokens.
 import contextlib
 import glob
 import json
+import math
 import os
 import re
 import shlex
@@ -50,8 +51,9 @@ VERIFIED_CLAUDE = "2.1.319"
 HOME = os.path.expanduser("~")
 # acm runs on macOS and Linux. Linux reads process details from /proc and keeps app settings under ~/.config
 LINUX = sys.platform.startswith("linux")
-# Native Windows support is partial: the shell function, statusline wrapper, IDE plugins, publisher session, and limit handoff
-# are not there yet. See docs/platforms.md. Windows reads processes through kernel32 and links folders with junctions
+# On native Windows, install.ps1 installs acm, setup puts PowerShell functions in the profile, and acm statusline replaces the shell
+# wrapper. IDE plugins, the publisher session, limit handoff, and Antigravity are not there yet. See docs/platforms.md.
+# Windows reads processes through kernel32 and links folders with junctions
 WINDOWS = os.name == "nt"
 # Where editors keep their user settings. On Linux this follows XDG_CONFIG_HOME, and on Windows it is %APPDATA%
 if WINDOWS:
@@ -2483,12 +2485,265 @@ def cmd_statusline_usage(data, args):
 STATUSLINE_TAP = os.path.join(HOME, ".local", "bin", "acm-statusline")
 
 
+# ---------- statusline wrapper in Python ----------
+# acm statusline does what bin/acm-statusline does, for systems without a POSIX shell and jq. Windows uses it.
+# The two must give the same output, and the StatuslineWrapper tests run against both
+
+SL_ESC = r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+SL_ESC_RE = re.compile(SL_ESC)
+SL_TOKEN_RE = re.compile(r" +|(?:" + SL_ESC + r"|[^ ])+")
+SL_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+SL_LINK_END_RE = re.compile(r"\x1b\]8;[^;]*;(?:\x07|\x1b\\)")
+
+
+def sl_width(text):
+    """Columns a string takes. Hangul, CJK, and emoji take two. A symbol counted too wide only folds a row early."""
+    n = 0
+    for ch in text:
+        c = ord(ch)
+        if c < 32 or 768 <= c <= 879 or 8203 <= c <= 8205 or c == 65279:
+            continue
+        wide = (4352 <= c <= 4447 or 8960 <= c <= 9215 or 9728 <= c <= 10175 or 11008 <= c <= 11263
+                or 11904 <= c <= 42191 or 44032 <= c <= 55203 or 63744 <= c <= 64255 or 65072 <= c <= 65135
+                or 65280 <= c <= 65376 or 65504 <= c <= 65510 or 126976 <= c <= 262141)
+        n += 2 if wide else 1
+    return n
+
+
+def sl_fold_line(line, w):
+    """Fold one line at spaces to rows w columns wide. Colors and links open at a fold close there and open again on the next row."""
+    if sl_width(SL_ESC_RE.sub("", line)) <= w:
+        return line
+    out, cur, n, gap, sgr, link = [], "", 0, "", "", ""
+    for t in SL_TOKEN_RE.findall(line):
+        if t.startswith(" "):
+            gap = t
+            continue
+        tw = sl_width(SL_ESC_RE.sub("", t))
+        if n > 0 and n + len(gap) + tw > w:
+            out.append(cur + ("\x1b]8;;\x1b\\" if link else "") + ("\x1b[0m" if sgr else ""))
+            cur, n = sgr + link + t, tw
+        else:
+            cur += gap + t
+            n += len(gap) + tw
+        gap = ""
+        for e in SL_ESC_RE.findall(t):
+            if SL_SGR_RE.fullmatch(e):
+                p = e[2:-1]
+                if p in ("", "0"):
+                    sgr = ""
+                elif p.startswith("0;"):
+                    sgr = e
+                else:
+                    sgr += e
+            elif e.startswith("\x1b]8;"):
+                link = "" if SL_LINK_END_RE.fullmatch(e) else e
+    return "\n".join(out + [cur + gap])
+
+
+def sl_fit(text):
+    """Fold lines wider than the terminal, as Claude Code passes its width in COLUMNS. Unchanged without COLUMNS or on any doubt."""
+    cols = os.environ.get("COLUMNS", "")
+    if not cols.isdigit():
+        return text
+    conf = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude"), "settings.json")
+    pad = 0
+    if os.path.isfile(conf):
+        try:
+            with open(conf, encoding="utf-8") as f:
+                settings = json.load(f)
+        except (OSError, ValueError):
+            return text
+        value = (settings.get("statusLine") or {}).get("padding") if isinstance(settings, dict) and isinstance(settings.get("statusLine"), dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+            pad = int(value)
+    w = int(cols) - 4 - 2 * pad
+    if w < 10:
+        return text
+    return "\n".join(sl_fold_line(line, w) for line in text.split("\n"))
+
+
+def sl_pct(w, now):
+    r = number(w.get("resets_at")) or 0
+    return 0 if 0 < r <= now else (number(w.get("used_percentage")) or 0)
+
+
+def sl_usage_tag(cfg, now):
+    """Every Claude account's usage, as acm-statusline's usage_tag gives it. None to leave it out."""
+    if cfg.get("statusline_usage") is False:
+        return None
+    recs = {}
+    for sub in ("usage", "poll"):
+        for path in sorted(glob.glob(os.path.join(STATE_DIR, sub, "*.json"))):
+            if os.path.getsize(path) == 0:
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    rec = json.load(f)
+            except (OSError, ValueError):
+                # jq stops on any broken file, so the tag is left out as acm-statusline does
+                return None
+            if sub == "poll":
+                rec = rec.get("usage") if isinstance(rec, dict) else None
+            if isinstance(rec, dict):
+                recs.setdefault(os.path.basename(path)[:-5], []).append(rec)
+    items = []
+    accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+    for acc_id, acc in accounts.items():
+        if not isinstance(acc, dict) or (acc.get("tool") or "claude") != "claude":
+            continue
+        rs = recs.get(acc_id, [])
+
+        def latest(k):
+            best = None
+            for r in rs:
+                if isinstance(r.get(k), dict):
+                    at = number(r[k].get("at")) or number(r.get("updated_at")) or 0
+                    if best is None or at >= best[0]:
+                        best = (at, r[k])
+            return best
+        five, seven = latest("five_hour"), latest("seven_day")
+        if five is None and seven is None:
+            continue
+        at = max(number(r.get("updated_at")) or 0 for r in rs)
+        item = acc_id + " "
+        if five is not None and now - five[0] < 86400:
+            item += f"{math.floor(sl_pct(five[1], now) + 0.5)}/"
+        item += (f"{math.floor(sl_pct(seven[1], now) + 0.5)}" if seven is not None else "0") + "%"
+        items.append(item + ("?" if now - at > 3600 else ""))
+    return " · ".join(items) if len(items) >= 2 else None
+
+
+def git_bash():
+    """Git Bash on Windows, which Claude Code runs statusline and hook commands with. The bash.exe on PATH may be WSL's,
+    so Git's own is looked for. None if Git for Windows is not installed."""
+    cands = [os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")]
+    git = shutil.which("git")
+    if git:
+        cands.append(os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe"))
+    cands += [os.path.join(os.environ.get(v, ""), "Git", "bin", "bash.exe") for v in ("ProgramFiles", "ProgramFiles(x86)")]
+    return next((c for c in cands if c and os.path.isfile(c)), None)
+
+
+def powershell():
+    """PowerShell 7 if installed, else Windows PowerShell."""
+    return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+
+
+def statusline_shell():
+    """The shell that runs the original statusline command, the one Claude Code would run it with:
+    sh on macOS and Linux, Git Bash on Windows, or PowerShell there when Git Bash is not installed."""
+    if not WINDOWS:
+        return ["/bin/sh", "-c"]
+    bash = git_bash()
+    return [bash, "-c"] if bash else [powershell(), "-NoProfile", "-NonInteractive", "-Command"]
+
+
+def statusline_main(args):
+    """acm statusline [original command]. Saves rate_limits from the statusline input per account, runs the original command,
+    and puts the [account] tag in front of its first line. Never fails, so the statusline always shows something."""
+    raw = sys.stdin.buffer.read()
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        payload = None
+    acc = os.environ.get("ACM_ACCOUNT", "")
+    cfg = None
+    if os.path.isfile(ACCOUNTS_FILE):
+        cfg = read_json(ACCOUNTS_FILE)
+        if isinstance(cfg, dict) and isinstance(cfg.get("accounts"), dict):
+            # Use the account acm set if it is a Claude account in the list. Otherwise find it by CLAUDE_CONFIG_DIR
+            all_ = cfg["accounts"]
+            ok = lambda a: isinstance(all_.get(a), dict) and (all_[a].get("tool") or "claude") == "claude"
+            if not (acc and ok(acc)):
+                d = os.environ.get("CLAUDE_CONFIG_DIR", "")
+                acc = next((k for k, v in all_.items() if ok(k) and (v.get("dir") or "") == d), "")
+        else:
+            cfg = None
+    if acc:
+        try:
+            statusline_record(acc, payload)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+    label = os.environ.get("ACM_LABEL", "")
+    if not label and acc:
+        a = (cfg or {}).get("accounts", {}).get(acc) if cfg else None
+        if isinstance(a, dict):
+            local = (a.get("email") or "").split("@")[0] if isinstance(a.get("email"), str) else ""
+            label = a.get("label") or local or acc
+        else:
+            label = acc
+    if label and cfg is not None:
+        summary = sl_usage_tag(cfg, int(time.time()))
+        if summary:
+            label = f"{label} · {summary}"
+    inner = " ".join(args)
+    if not inner:
+        out = f"[{label}]\n" if label else ""
+    else:
+        try:
+            r = subprocess.run(statusline_shell() + [inner], input=raw, capture_output=True)
+            text = r.stdout.decode("utf-8", "replace")
+        except OSError:
+            text = ""
+        if text:
+            first, nl, rest = text.partition("\n")
+            out = (f"[{label}] {first}" if label else first) + "\n" + rest
+        else:
+            out = ""
+    sys.stdout.buffer.write(sl_fit(out).encode("utf-8"))
+    sys.stdout.flush()
+    return 0
+
+
+def statusline_record(acc, payload):
+    """Keep this account's rate_limits from the statusline input in usage/<account>.json.
+    Claude Code drops a window from the input once its reset passes. A dropped window keeps its last record and the time it was received."""
+    rl = payload.get("rate_limits") if isinstance(payload, dict) else None
+    if not isinstance(rl, dict) or not (rl.get("five_hour") or rl.get("seven_day")):
+        return
+    os.makedirs(USAGE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(USAGE_DIR, f"{acc}.json")
+    old = read_json(path)
+    old = old if isinstance(old, dict) else {}
+    t = int(time.time())
+
+    def window(k):
+        if rl.get(k):
+            if not isinstance(rl[k], dict):
+                raise TypeError(k)
+            return dict(rl[k], at=t)
+        w = old.get(k)
+        return dict(w, at=w.get("at") or old.get("updated_at") or t) if isinstance(w, dict) else None
+    model = (payload.get("model") or {}).get("id") if isinstance(payload.get("model"), dict) else None
+    rec = {"account": acc, "five_hour": window("five_hour"), "seven_day": window("seven_day"),
+           "model": model or old.get("model"), "updated_at": t}
+    save_json(path, {k: v for k, v in rec.items() if v is not None})
+
+
+def ps_quote(text):
+    """text as a PowerShell single-quoted string."""
+    return "'" + text.replace("'", "''") + "'"
+
+
+def win_statusline_prefix(bash):
+    """The statusLine command that runs acm statusline on Windows, without the original command.
+    Claude Code runs it with Git Bash, or with PowerShell when Git Bash is not installed. Both take forward slashes.
+    PowerShell needs & to run a quoted path. The Python acm runs with is used, since a .cmd file would hand the arguments to cmd.exe"""
+    python, script = (p.replace("\\", "/") for p in (sys.executable, ACM_BIN))
+    if bash:
+        return " ".join(shlex.quote(a) for a in (python, "-X", "utf8", script, "statusline"))
+    return f"& {ps_quote(python)} -X utf8 {ps_quote(script)} statusline"
+
+
 def statusline_parts(command):
     """(True, original command) if the statusLine command goes through acm-statusline, else (False, None).
     The original command is kept only as the wrapper's argument. Claude Code does not protect files acm keeps on its own, so a command a session
     writes to such a file without asking could become every session's statusline at the next install. No argument means no original command."""
     if not isinstance(command, str):
         return False, None
+    if WINDOWS:
+        return win_statusline_parts(command)
     try:
         tokens = shlex.split(command)
     except ValueError:
@@ -2503,7 +2758,29 @@ def statusline_parts(command):
 
 def statusline_command(inner):
     """statusLine command with the original command quoted as a single wrapper argument."""
+    if WINDOWS:
+        bash = git_bash() is not None
+        return win_statusline_prefix(bash) + (" " + (shlex.quote(inner) if bash else ps_quote(inner)) if inner else "")
     return shlex.quote(STATUSLINE_TAP) + (" " + shlex.quote(inner) if inner else "")
+
+
+def win_statusline_parts(command):
+    """statusline_parts for the Windows command, in either the Git Bash or the PowerShell form."""
+    for bash in (True, False):
+        prefix = win_statusline_prefix(bash)
+        if command == prefix:
+            return True, ""
+        if not command.startswith(prefix + " "):
+            continue
+        rest = command[len(prefix) + 1:]
+        if bash:
+            try:
+                return True, " ".join(shlex.split(rest))
+            except ValueError:
+                return True, rest
+        m = re.fullmatch(r"'((?:[^']|'')*)'", rest)
+        return True, m.group(1).replace("''", "'") if m else rest
+    return False, None
 
 
 def with_statusline(text, cur, new):
@@ -2550,10 +2827,6 @@ def write_statusline_settings(settings, text, new_text):
 
 
 def cmd_install_statusline(data, args):
-    if WINDOWS:
-        # acm-statusline is a POSIX shell script. Without it, usage comes only from the /usage poll
-        print("The statusline wrapper does not run on native Windows yet, so it was not installed. Usage comes from polling /usage")
-        return
     settings = os.path.join(SHARED, "settings.json")
     text = read_statusline_settings(settings)
     cur = (json.loads(text or "{}").get("statusLine") or {}).get("command")
@@ -3314,8 +3587,43 @@ codex() {
 """ % ("|".join(PASSTHROUGH), "|".join(CODEX_PASSTHROUGH))
 
 
+def ps_dq(text):
+    """text as a PowerShell double-quoted string in plain ASCII. Windows PowerShell decodes a command's output in the console
+    code page, so characters outside ASCII, as in a Korean user name, are written as [char] codes."""
+    out = []
+    for ch in text:
+        if ch in '"`$':
+            out.append("`" + ch)
+        elif ord(ch) < 128:
+            out.append(ch)
+        else:
+            units = ch.encode("utf-16-le")
+            out += [f"$([char]0x{int.from_bytes(units[i:i + 2], 'little'):04x})" for i in range(0, len(units), 2)]
+    return '"' + "".join(out) + '"'
+
+
+def powershell_init():
+    """PowerShell functions that send claude and codex typed in a terminal through acm, like SHELL_INIT for zsh and bash.
+    They call Python and acm directly. Going through acm.cmd would hand the arguments to cmd.exe, which reads & and % in them"""
+    acm = f"& {ps_dq(sys.executable)} -X utf8 {ps_dq(ACM_BIN)}"
+    out = []
+    for tool, passthrough in (("claude", PASSTHROUGH), ("codex", CODEX_PASSTHROUGH)):
+        names = ", ".join(ps_quote(a) for a in passthrough)
+        out.append(f"""function global:{tool} {{
+  $real = Get-Command {tool} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  $direct = $args.Count -gt 0 -and @({names}) -contains $args[0]
+  if ($real -and ($direct -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected)) {{
+    & $real.Source @args
+  }} else {{
+    {acm} {tool} @args
+  }}
+}}
+""")
+    return "".join(out)
+
+
 def cmd_shell_init(data, args):
-    print(SHELL_INIT, end="")
+    print(powershell_init() if "--powershell" in args else SHELL_INIT, end="")
 
 
 def cmd_rm(data, args):
@@ -4066,9 +4374,75 @@ def read_text(path):
         return ""
 
 
+PS_PATH_LINE = '$env:Path = "$env:USERPROFILE\\.local\\bin;$env:Path"'
+PS_FUNC_LINE = 'if (Get-Command acm -ErrorAction SilentlyContinue) { Invoke-Expression ((acm shell-init --powershell) -join "`n") }'
+PS_NAMES = {"pwsh": "PowerShell 7", "powershell": "Windows PowerShell"}
+
+
+def ps_profiles():
+    """[(shell, profile path, execution policy)] for PowerShell 7 and Windows PowerShell, whichever are installed."""
+    out = []
+    for exe in PS_NAMES:
+        found = shutil.which(exe)
+        if not found:
+            continue
+        got = quick_run([found, "-NoProfile", "-NonInteractive", "-Command",
+                         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"],
+                        timeout=60)
+        lines = [line.strip() for line in got.splitlines() if line.strip()]
+        if len(lines) >= 2:
+            out.append((exe, lines[0], lines[1]))
+    return out
+
+
+def setup_powershell(run):
+    """Windows: put the PATH line and the functions into each PowerShell profile, and let PowerShell run the profile."""
+    profiles = ps_profiles()
+    if not profiles:
+        run.left("PowerShell was not found. Start sessions with acm claude and acm codex")
+        return
+    on_path = os.path.normcase(os.path.dirname(ACM_BIN)) in [os.path.normcase(p) for p in os.environ.get("PATH", "").split(os.pathsep)]
+    for exe, path, policy in profiles:
+        name, short = PS_NAMES[exe], path.replace(HOME, "~")
+        text = read_text(path)
+        need_path = not on_path and RC_PATH_MARK not in text
+        need_func = "acm shell-init" not in text
+        if not need_path and not need_func:
+            run.ok(f"claude and codex typed in {name} go through acm ({short})")
+        elif run.ask(f"Add {'PATH and ' if need_path else ''}the functions to the {name} profile ({short}) so claude and codex typed there go through acm?"):
+            block = (f"\n{RC_PATH_MARK}\n{PS_PATH_LINE}\n" if need_path else "") + (f"\n{RC_FUNC_MARK}\n{PS_FUNC_LINE}\n" if need_func else "")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(("\n" if text and not text.endswith("\n") else "") + block)
+            run.done(f"Added them to {short}. New {name} windows pick them up")
+        else:
+            run.left(f"add `{PS_FUNC_LINE}` to {short}")
+            continue
+        # Windows PowerShell does not run any script, the profile included, until the user allows it
+        if policy in ("Restricted", "AllSigned"):
+            ask = f"{name} runs no profile script under the {policy} policy. Set RemoteSigned for your user so it runs the profile?"
+            if run.ask(ask) and run_attached([shutil.which(exe), "-NoProfile", "-NonInteractive", "-Command",
+                                              "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"]).returncode == 0:
+                run.done(f"Set the {name} execution policy to RemoteSigned for your user")
+            else:
+                run.left(f"in {name}, run Set-ExecutionPolicy -Scope CurrentUser RemoteSigned so the profile runs")
+
+
+def undo_powershell():
+    for exe, path, _ in ps_profiles():
+        text = read_text(path)
+        new = text
+        for mark, line in ((RC_PATH_MARK, PS_PATH_LINE), (RC_FUNC_MARK, PS_FUNC_LINE)):
+            new = new.replace(f"\n{mark}\n{line}\n", "")
+        if new != text:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(new)
+            print(f"Removed the lines acm added from {path.replace(HOME, '~')}")
+
+
 def setup_shell(run):
     if WINDOWS:
-        run.skip("the PowerShell function that sends claude and codex through acm is not ready yet. Start sessions with acm claude and acm codex")
+        setup_powershell(run)
         return
     rc = shell_rc()
     text = read_text(rc)
@@ -4531,6 +4905,9 @@ def undo_vscode(saved):
 
 def setup_undo():
     """Revert the rc lines and IDE settings setup added. Accounts and publisher settings stay as they are."""
+    if WINDOWS:
+        undo_powershell()
+        return
     rc = shell_rc()
     text = read_text(rc)
     new = text
@@ -4642,9 +5019,6 @@ def doctor_agy(run):
 
 
 def doctor_statusline(run, data, sessions):
-    if WINDOWS:
-        run.skip("the statusline wrapper does not run on native Windows yet, so usage comes from polling /usage")
-        return
     settings = read_json(os.path.join(SHARED, "settings.json"))
     command = ((settings if isinstance(settings, dict) else {}).get("statusLine") or {}).get("command")
     wrapped, inner = statusline_parts(command)
@@ -4777,19 +5151,22 @@ def cmd_version(data, args):
 
 def cmd_upgrade(data, args):
     """Pull the installed repository with git pull and run install.sh again."""
-    if WINDOWS:
-        die("acm upgrade needs install.sh, which does not run on native Windows yet. Pull the repository and copy bin/acm again")
     inst = read_json(INSTALL_FILE) or {}
     src = inst.get("source")
-    if not src or not os.path.isfile(os.path.join(src, "install.sh")):
-        die("Could not find the installed repository. Get the repository and run ./install.sh again, and acm upgrade works from then on")
+    installer = "install.ps1" if WINDOWS else "install.sh"
+    if not src or not os.path.isfile(os.path.join(src, installer)):
+        die(f"Could not find the installed repository. Get the repository and run {installer} again, and acm upgrade works from then on")
     if "--no-pull" not in args:
         if subprocess.run(["git", "-C", src, "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
             die(f"{src} is not a git repository. Update the source yourself, then acm upgrade --no-pull")
         print(f"Pulling {src}")
         if run_attached(["git", "-C", src, "pull", "--ff-only"]).returncode != 0:
             die("git pull --ff-only failed. Fix the repository yourself and run again")
-    cmd = ["sh", os.path.join(src, "install.sh")] + (["--no-app"] if inst.get("no_app") else [])
+    if WINDOWS:
+        # install.ps1 replaces the acm this runs from. Windows allows that for a script Python has already read
+        cmd = [powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(src, installer)]
+    else:
+        cmd = ["sh", os.path.join(src, "install.sh")] + (["--no-app"] if inst.get("no_app") else [])
     sys.exit(run_attached(cmd, cwd=src).returncode)
 
 
@@ -5155,6 +5532,12 @@ def main():
     if argv and argv[0] in ("help", "-h", "--help"):
         print(HELP)
         return
+    # The statusline runs often and must always print. It needs no account list loaded or created
+    if argv[:1] == ["statusline"]:
+        try:
+            sys.exit(statusline_main(argv[1:]))
+        except Exception:
+            sys.exit(0)
     # Publisher session hook. Handled before anything else so a failure reading accounts.json still ends in blocking
     if argv[:2] == ["publisher", "guard"]:
         sys.exit(publisher_guard_main())
