@@ -4,7 +4,7 @@ This guide covers installing and using acm, one feature per section, so read onl
 
 ## Install
 
-acm runs on macOS and Linux. Linux support is new: install, setup, IDE settings, and session tracking were tested in a Debian container, but not yet with real signed-in accounts. Native Windows has its base in the code but cannot be installed yet. [Platform support plan](docs/platforms.md) lists what is there and what is left. Install these tools first.
+acm runs on macOS and Linux. Linux support is new: install, setup, IDE settings, and session tracking were tested in a Debian container, but not yet with real signed-in accounts. Native Windows is new and has not been tried with real signed-in accounts. See [On Windows](#on-windows). Install these tools first.
 
 | Tool | Needed |
 |---|---|
@@ -27,6 +27,28 @@ If `python3`, `jq`, or `claude` is missing, `install.sh` stops and tells you how
 4. When setup asks whether to add an account, add one and sign in with it. The default account `cl1` is your current `~/.claude`, so it needs nothing.
 5. Open a new terminal and type `claude`. The shell function that setup added to your rc file sends it to `acm claude`, which starts on the Claude account with the most headroom.
 6. Run `acm status` to check sign-in and usage for each account.
+
+### On Windows
+
+acm runs in PowerShell on native Windows. It needs Python 3.9 or later from python.org and Claude Code from its native installer. Git for Windows is optional. With it, Claude Code runs the statusline through Git Bash, and without it through PowerShell, and acm wraps the statusline to fit either. `jq` is not needed.
+
+```powershell
+git clone https://github.com/dodokim-lab/ai-account-manager.git
+cd ai-account-manager
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` copies acm to `~\.local\bin` with an `acm.cmd` beside it, wraps the statusline, and runs `acm setup`. Setup adds the `claude` and `codex` functions to the PowerShell profile. Windows PowerShell runs no profile until scripts are allowed, so setup offers to set the RemoteSigned policy for your user. Open a new PowerShell window and type `claude`.
+
+These do not work on native Windows yet. Use WSL 2 for them.
+
+- Artifact collection, since the publisher session runs in tmux
+- Moving a session to another account at its limit. `acm resume` continues it on another account
+- IDE plugins going through acm
+- Antigravity usage
+- The menu bar app. `acm status` shows the same accounts
+
+Folders in the account folders are linked with junctions. A file such as `settings.json` needs a symbolic link, which Windows allows only with Developer Mode on (Settings > System > For developers). Without it, acm reports each file it could not link. To remove an account folder, use Explorer or `cmd /c rmdir /s /q`. In Windows PowerShell, `Remove-Item -Recurse` may follow a junction and delete the shared files.
 
 ## Adding Claude accounts
 
@@ -100,6 +122,8 @@ acm setup --undo           # revert the shell lines and the IDE plugin settings
 ./install.sh --uninstall   # also restore the statusline and remove the CLI and the app
 ```
 
+On Windows, `.\install.ps1 -Uninstall` reverts the PowerShell profile lines and the statusline and removes the CLI.
+
 Both keep the account folders and `~/.acm`. They hold login data, so deleting them is your call.
 
 ## Troubleshooting
@@ -130,9 +154,9 @@ Both keep the account folders and `~/.acm`. They hold login data, so deleting th
 | Path | Contents |
 |---|---|
 | `bin/acm` | The CLI. Uses only the Python 3.9 standard library |
-| `bin/acm-statusline` | Statusline wrapper. Records usage, then runs your original statusline |
+| `bin/acm-statusline` | Statusline wrapper. Records usage, then runs your original statusline. Windows uses `acm statusline`, the same wrapper in Python |
 | `app/` | SwiftUI sources of the menu bar app and `build.sh`. Built for macOS 14 or later on Apple silicon. It is ad-hoc signed, so it runs only on the Mac that built it |
 | `docs/` | Detailed docs per feature and the logo `logo.svg`. `docs/readme/` holds the README image, the social preview, and the script that draws them |
 | `tests/` | Tests that run in a fake home folder. `python3 -m unittest discover -s tests` |
-| `install.sh` | Install and uninstall |
+| `install.sh`, `install.ps1` | Install and uninstall, on macOS and Linux and on Windows |
 | `~/.acm/` | State: `accounts.json`, usage per account, poll and session records, the publisher session folder. Kept at 0700 so only you can open it |

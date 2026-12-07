@@ -21,7 +21,7 @@ acm is a launcher that makes those accounts work as one. Keep typing `claude` an
 
 ## Quick start
 
-acm runs on macOS and Linux, and Linux support is new. It needs `python3`, `jq`, and `claude`. Codex accounts need `codex`, and the macOS menu bar app needs `swiftc`. [Install](GUIDE.md#install) in the guide has the details.
+acm runs on macOS and Linux, and Linux support is new. Native Windows is newer still, and [On Windows](GUIDE.md#on-windows) has its install. It needs `python3`, `jq`, and `claude`. Codex accounts need `codex`, and the macOS menu bar app needs `swiftc`. [Install](GUIDE.md#install) in the guide has the details.
 
 1. Quit JetBrains IDEs and running claude sessions. While they run, setup puts off some settings.
 2. Clone the repository and run `install.sh`. It installs acm and runs `acm setup`.

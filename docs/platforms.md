@@ -1,6 +1,6 @@
 # Platform support plan
 
-This doc plans support for Linux, Claude Desktop, and Windows, in that order. For each one it lists what has to change, how to test it, and when it counts as done. Linux support is in the code and passes in a container, but has not been tried with real signed-in accounts. Native Windows has its base in the code and is checked only in CI, without install or the shell function yet. Claude Desktop has not started. The code locations below were taken from `bin/acm`, `bin/acm-statusline`, and `install.sh` on 2026-11-03, and the Windows ones on 2026-12-07.
+This doc plans support for Linux, Claude Desktop, and Windows, in that order. For each one it lists what has to change, how to test it, and when it counts as done. Linux support is in the code and passes in a container, but has not been tried with real signed-in accounts. Native Windows installs and runs from PowerShell and passes CI, but has not been tried with real signed-in accounts either. Claude Desktop has not started. The code locations below were taken from `bin/acm`, `bin/acm-statusline`, and `install.sh` on 2026-11-03, and the Windows ones on 2026-12-07.
 
 ## The order follows cost and what blocks each step
 
@@ -77,9 +77,9 @@ A session started with `acm desktop` runs on the picked account, shares `~/.clau
 
 Inside WSL 2, Claude Code and Codex are Linux programs, so the Linux step already covers them. The only Windows-specific work there is the editor case. VS Code with the WSL extension keeps settings in `~/.vscode-server`, and JetBrains IDEs on Windows keep settings on the Windows side. Setup should report these as remaining steps instead of guessing.
 
-### Native Windows has its base and lacks the parts around it
+### Native Windows installs and runs from PowerShell
 
-The base is what every command runs on: locks, starting claude and codex, background children, the shared folder, and finding sessions. With it, `acm status`, `acm add`, `acm sync`, `acm poll`, `acm claude`, and `acm codex` can run in PowerShell. The parts that connect acm to the terminal, editors, and Claude Code settings are not there yet, so acm does not install itself on Windows.
+`install.ps1` installs acm, and `acm setup` puts PowerShell functions for `claude` and `codex` in the profile, so typing `claude` in PowerShell starts on the picked account as it does in zsh. It has passed CI but not yet a test with real signed-in accounts. The base below is what every command runs on, and the parts after it connect acm to PowerShell and Claude Code.
 
 | Part | macOS and Linux | Native Windows now |
 |---|---|---|
@@ -91,33 +91,37 @@ The base is what every command runs on: locks, starting claude and codex, backgr
 | Text encoding | UTF-8 | acm runs itself again in Python's UTF-8 mode. Otherwise Python reads and writes text in the system code page, which garbles labels and the tools' output |
 | Saving JSON | `os.replace` | Tried again for up to a second while another process has the file open, since Windows refuses to replace it then |
 
+The parts that connect acm to PowerShell and Claude Code:
+
+| Part | macOS and Linux | Native Windows now |
+|---|---|---|
+| Install | `install.sh` copies `bin/acm` to `~/.local/bin` | `install.ps1` copies it there with an `acm.cmd` that runs it with `python -X utf8`. It finds Python through the py launcher first, since a bare `python` may be the Microsoft Store stub. `acm upgrade` runs `install.ps1` again |
+| Shell function | `acm shell-init` in `.zshrc` or the bash rc file | `acm shell-init --powershell` in each PowerShell profile. The functions call Python and acm directly, because going through `acm.cmd` would let cmd.exe read `&` and `%` in the arguments. Windows PowerShell runs no profile under its default Restricted policy, so setup offers to set RemoteSigned for the user |
+| Statusline wrapper | `bin/acm-statusline`, a shell script that needs `jq` | `acm statusline`, the same wrapper in Python. Claude Code runs the statusLine with Git Bash, or with PowerShell when Git Bash is missing, so the command is written in the form that shell takes, and acm runs the original statusline with the same shell.[4] The tests of the shell wrapper run against it too |
+
 These features are off on native Windows. `acm setup` says so for each one instead of listing it as a step left:
 
-- The shell function. Start sessions with `acm claude` and `acm codex`.
-- The statusline wrapper, a POSIX shell script. Usage comes from polling `/usage` only, so it updates later than on macOS.
 - IDE plugins.
 - The publisher session, which runs in tmux. Use WSL 2 to collect artifacts.
 - Moving a session at its limit, which needs a terminal and POSIX signals. `acm resume` continues the session on another account.
 - Antigravity usage. A signed-out agy opens its sign-in page, and what stops that during a background poll is a shell script.
-- `acm upgrade`, which runs `install.sh`.
 
 ### What is left for native Windows
 
-1. `install.ps1`, which copies `bin/acm` and adds an `acm.cmd` that runs it with `python -X utf8`. Until then, run `python bin\acm` from the repository.
-2. A PowerShell function in `$PROFILE` that sends `claude` and `codex` through acm. cmd is not supported.
-3. The statusline wrapper moved into Python as `acm statusline`, so one wrapper runs everywhere and `jq` is no longer needed. Measure its start time first, because the statusline runs often.
-4. Whether sessions are found when claude or codex is installed through npm. The snapshot looks for `claude.exe` and `codex.exe`, and an npm install may run as `node.exe` behind a `.cmd` file.
-5. Arguments passed through a `.cmd` file such as npm's `codex.cmd` go through cmd.exe, which reads characters like `&` and `%` itself. Check whether a prompt with them reaches codex unchanged.
-6. File links without Developer Mode. Either ask for Developer Mode in setup, or change the layout so only folders are linked.
-7. Check that `CLAUDE_CONFIG_DIR` and `CODEX_HOME` keep each account's sign-in separate on Windows, and that `claude -p /usage` and `codex app-server` answer the same way there.
-8. Where Claude Code keeps temp files on Windows, before the publisher guard can run there. `CLAUDE_TMP` is unset on Windows, so the guard would allow no scratchpad reads.
-9. How Codex writes hook trust keys in `config.toml` on Windows. The paths hold backslashes, so a key is either an escaped basic string or a literal string. acm reads both and writes escaped basic strings, which TOML allows, but only test files have been checked.
+1. The end-to-end test with real signed-in accounts on a Windows machine, the Linux one without the publisher session.
+2. Whether sessions are found when claude or codex is installed through npm. The snapshot looks for `claude.exe` and `codex.exe`, and an npm install may run as `node.exe` behind a `.cmd` file.
+3. Arguments passed to a `.cmd` file such as npm's `codex.cmd` go through cmd.exe, which reads characters like `&` and `%` itself. Check whether a prompt with them reaches codex unchanged.
+4. File links without Developer Mode. Either ask for Developer Mode in setup, or change the layout so only folders are linked.
+5. Check that `CLAUDE_CONFIG_DIR` and `CODEX_HOME` keep each account's sign-in separate on Windows, and that `claude -p /usage` and `codex app-server` answer the same way there. The Claude Code docs say credentials go to `.credentials.json` in the config folder on Windows.[4]
+6. Whether a statusline written for Git Bash keeps working if Git for Windows is installed or removed later. `acm doctor` reports a statusLine command that no longer matches, and `acm install-statusline` writes it again.
+7. Where Claude Code keeps temp files on Windows, before the publisher guard can run there. `CLAUDE_TMP` is unset on Windows, so the guard would allow no scratchpad reads.
+8. How Codex writes hook trust keys in `config.toml` on Windows. The paths hold backslashes, so a key is either an escaped basic string or a literal string. acm reads both and writes escaped basic strings, which TOML allows, but only test files have been checked.
 
 ### How it is tested
 
 The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time. The first full run passed with 85 of 179 tests skipped.[3]
 
-The last step is an end-to-end test on a real Windows machine, the Linux one without the publisher session.
+The same job runs `install.ps1` in a fake home with a `claude` that only answers `--version`. It checks that setup wrote both PowerShell profiles, adds an account, loads the functions, runs the statusLine command through Git Bash, and runs `acm upgrade --no-pull`. A last step opens Windows PowerShell, loads the profile setup wrote, and finds the `claude` and `codex` functions and `acm` on PATH.[5]
 
 ### Done when
 
@@ -131,3 +135,7 @@ The last step is an end-to-end test on a real Windows machine, the Linux one wit
 [2] 2026-11-04, Docker image `python:3.9-slim` (Debian) on aarch64 with procps, jq, git, and tmux added. Claude Code itself was not installed, so the session and IDE checks used fake commands and folders.
 
 [3] 2026-12-07, GitHub Actions `windows-latest` with Python 3.12.10, commit ec799fc. The first run found that the Codex hook trust mirror put Windows paths into TOML strings without escaping them, which ec799fc fixed.
+
+[4] Claude Code docs, read on 2026-12-07: the Windows configuration section of https://code.claude.com/docs/en/statusline and the credential management section of https://code.claude.com/docs/en/authentication
+
+[5] 2026-12-07, GitHub Actions `windows-latest`, commit bef6038. Earlier runs found two problems, both fixed: Windows PowerShell started from PowerShell 7 could not load its own modules, and it reported an empty `$PROFILE` when started under `install.ps1`.

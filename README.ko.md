@@ -21,7 +21,7 @@ acm 은 이 계정들을 하나처럼 쓰게 하는 런처다. `claude` 와 `cod
 
 ## 빠른 시작
 
-macOS 와 Linux 에서 돌고 Linux 지원은 새로 넣었다. `python3` 와 `jq`, `claude` 가 있어야 한다. Codex 계정에는 `codex` 가, macOS 메뉴바 앱에는 `swiftc` 가 더 필요하다. 자세한 것은 사용 안내의 [Install](GUIDE.md#install) 에 있다.
+macOS 와 Linux 에서 돌고 Linux 지원은 새로 넣었다. 네이티브 Windows 지원은 그보다 더 최근에 넣었다. Windows 설치는 사용 안내의 [On Windows](GUIDE.md#on-windows) 에 있다. `python3` 와 `jq`, `claude` 가 있어야 한다. Codex 계정에는 `codex` 가, macOS 메뉴바 앱에는 `swiftc` 가 더 필요하다. 자세한 것은 사용 안내의 [Install](GUIDE.md#install) 에 있다.
 
 1. JetBrains IDE 와 떠 있는 claude 세션을 모두 닫는다. 떠 있으면 setup 이 일부 설정을 뒤로 미룬다.
 2. 저장소를 받아 `install.sh` 를 돌린다. acm 을 깔고 `acm setup` 을 부른다.
