@@ -75,6 +75,10 @@ jobs:
           $env:ACM_SETUP = "--yes"
           powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1
           if ($LASTEXITCODE) { throw "install.ps1 failed" }
+          foreach ($p in "Documents\PowerShell", "Documents\WindowsPowerShell") {
+            $f = Join-Path $fake "$p\Microsoft.PowerShell_profile.ps1"
+            if (-not ((Test-Path $f) -and (Select-String -Path $f -SimpleMatch "acm shell-init" -Quiet))) { throw "install did not set up $f" }
+          }
           $acm = Join-Path $fake ".local\bin\acm.cmd"
           & $acm add cl2
           if ($LASTEXITCODE) { throw "acm add failed" }
@@ -99,8 +103,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
+          # PowerShell puts the profile under USERPROFILE, so setup wrote it into the fake home
           $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "home"
-          . $PROFILE.CurrentUserCurrentHost
+          . (Join-Path $env:USERPROFILE "Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1")
           if ((Get-Command claude).CommandType -ne "Function") { throw "the profile did not make the claude function" }
           if ((Get-Command codex).CommandType -ne "Function") { throw "the profile did not make the codex function" }
           acm version

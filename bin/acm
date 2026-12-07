@@ -4386,19 +4386,27 @@ PS_NAMES = {"pwsh": "PowerShell 7", "powershell": "Windows PowerShell"}
 
 
 def ps_profiles():
-    """[(shell, profile path, execution policy)] for PowerShell 7 and Windows PowerShell, whichever are installed."""
+    """[(shell, profile path, execution policy)] for PowerShell 7 and Windows PowerShell, whichever are installed.
+    The path is None when that PowerShell did not tell it, and the policy then holds why."""
     out = []
     for exe in PS_NAMES:
         found = shutil.which(exe)
         if not found:
             continue
-        got = quick_run([found, "-NoProfile", "-NonInteractive", "-Command",
-                         "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"],
-                        timeout=60, env=ps_env())
-        lines = [line.strip() for line in got.splitlines() if line.strip()]
+        try:
+            r = subprocess.run([found, "-NoProfile", "-NonInteractive", "-Command",
+                                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"],
+                               capture_output=True, text=True, timeout=120, env=ps_env())
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out.append((exe, None, f"{type(e).__name__}: {e}"))
+            continue
+        lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]
         # Without the policy line the profile is still set up, and the policy is left alone
         if lines and lines[0].lower().endswith(".ps1"):
             out.append((exe, lines[0], lines[1] if len(lines) > 1 else "unknown"))
+        else:
+            why = next((line.strip() for line in (r.stderr + r.stdout).splitlines() if line.strip()), f"exit code {r.returncode}")
+            out.append((exe, None, why[:200]))
     return out
 
 
@@ -4410,6 +4418,9 @@ def setup_powershell(run):
         return
     on_path = os.path.normcase(os.path.dirname(ACM_BIN)) in [os.path.normcase(p) for p in os.environ.get("PATH", "").split(os.pathsep)]
     for exe, path, policy in profiles:
+        if path is None:
+            run.left(f"{PS_NAMES[exe]} did not tell its profile path ({policy}). Run acm setup again")
+            continue
         name, short = PS_NAMES[exe], path.replace(HOME, "~")
         text = read_text(path)
         need_path = not on_path and RC_PATH_MARK not in text
@@ -4437,6 +4448,8 @@ def setup_powershell(run):
 
 def undo_powershell():
     for exe, path, _ in ps_profiles():
+        if path is None:
+            continue
         text = read_text(path)
         new = text
         for mark, line in ((RC_PATH_MARK, PS_PATH_LINE), (RC_FUNC_MARK, PS_FUNC_LINE)):
