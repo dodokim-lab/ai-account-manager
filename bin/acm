@@ -1309,10 +1309,10 @@ def parse_etime(text):
     return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
-def quick_run(cmd, timeout=10):
+def quick_run(cmd, timeout=10, env=None):
     """The command's stdout. Empty string if it does not finish in time or cannot run."""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env).stdout
     except (subprocess.TimeoutExpired, OSError):
         return ""
 
@@ -2630,6 +2630,12 @@ def powershell():
     return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
 
 
+def ps_env():
+    """Environment for a PowerShell child. PSModulePath goes, since PowerShell 7 sets it to its own modules, and Windows PowerShell
+    started with that value cannot load its own Get-ExecutionPolicy. Each version builds its default when it is missing."""
+    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+
+
 def statusline_shell():
     """The shell that runs the original statusline command, the one Claude Code would run it with:
     sh on macOS and Linux, Git Bash on Windows, or PowerShell there when Git Bash is not installed."""
@@ -2682,7 +2688,7 @@ def statusline_main(args):
         out = f"[{label}]\n" if label else ""
     else:
         try:
-            r = subprocess.run(statusline_shell() + [inner], input=raw, capture_output=True)
+            r = subprocess.run(statusline_shell() + [inner], input=raw, capture_output=True, env=None if git_bash() or not WINDOWS else ps_env())
             text = r.stdout.decode("utf-8", "replace")
         except OSError:
             text = ""
@@ -4388,10 +4394,11 @@ def ps_profiles():
             continue
         got = quick_run([found, "-NoProfile", "-NonInteractive", "-Command",
                          "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"],
-                        timeout=60)
+                        timeout=60, env=ps_env())
         lines = [line.strip() for line in got.splitlines() if line.strip()]
-        if len(lines) >= 2:
-            out.append((exe, lines[0], lines[1]))
+        # Without the policy line the profile is still set up, and the policy is left alone
+        if lines and lines[0].lower().endswith(".ps1"):
+            out.append((exe, lines[0], lines[1] if len(lines) > 1 else "unknown"))
     return out
 
 
@@ -4422,7 +4429,7 @@ def setup_powershell(run):
         if policy in ("Restricted", "AllSigned"):
             ask = f"{name} runs no profile script under the {policy} policy. Set RemoteSigned for your user so it runs the profile?"
             if run.ask(ask) and run_attached([shutil.which(exe), "-NoProfile", "-NonInteractive", "-Command",
-                                              "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"]).returncode == 0:
+                                              "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"], env=ps_env()).returncode == 0:
                 run.done(f"Set the {name} execution policy to RemoteSigned for your user")
             else:
                 run.left(f"in {name}, run Set-ExecutionPolicy -Scope CurrentUser RemoteSigned so the profile runs")

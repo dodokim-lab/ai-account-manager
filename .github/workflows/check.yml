@@ -94,13 +94,13 @@ jobs:
           & $acm upgrade --no-pull
           if ($LASTEXITCODE) { throw "acm upgrade failed" }
           & $acm version
-      - name: Debug Windows PowerShell profile lookup
-        shell: pwsh
+      # Setup wrote both PowerShell profiles. Windows PowerShell, the one most people open, loads them into functions
+      - name: Load the Windows PowerShell profile
+        shell: powershell
         run: |
-          $code = @'
-          import subprocess as s
-          for exe in ("powershell", "pwsh"):
-              r = s.run([exe, "-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"], capture_output=True, text=True)
-              print(exe, repr(r.stdout), repr(r.stderr[:600]), r.returncode)
-          '@
-          python -X utf8 -c $code
+          $ErrorActionPreference = "Stop"
+          $env:USERPROFILE = Join-Path $env:RUNNER_TEMP "home"
+          . $PROFILE.CurrentUserCurrentHost
+          if ((Get-Command claude).CommandType -ne "Function") { throw "the profile did not make the claude function" }
+          if ((Get-Command codex).CommandType -ne "Function") { throw "the profile did not make the codex function" }
+          acm version
