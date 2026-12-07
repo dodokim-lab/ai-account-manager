@@ -4385,9 +4385,14 @@ PS_FUNC_LINE = 'if (Get-Command acm -ErrorAction SilentlyContinue) { Invoke-Expr
 PS_NAMES = {"pwsh": "PowerShell 7", "powershell": "Windows PowerShell"}
 
 
+# Each PowerShell keeps its profile for the console host in its own folder under Documents
+PS_PROFILE_DIRS = {"pwsh": "PowerShell", "powershell": "WindowsPowerShell"}
+
+
 def ps_profiles():
     """[(shell, profile path, execution policy)] for PowerShell 7 and Windows PowerShell, whichever are installed.
-    The path is None when that PowerShell did not tell it, and the policy then holds why."""
+    $PROFILE comes back empty from a Windows PowerShell started under install.ps1, so the path is built from the Documents
+    folder, which may have moved to OneDrive. The path is None when that PowerShell did not answer, and the policy then holds why."""
     out = []
     for exe in PS_NAMES:
         found = shutil.which(exe)
@@ -4395,18 +4400,20 @@ def ps_profiles():
             continue
         try:
             r = subprocess.run([found, "-NoProfile", "-NonInteractive", "-Command",
-                                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy"],
+                                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
+                                "'docs=' + [Environment]::GetFolderPath('MyDocuments'); 'policy=' + (Get-ExecutionPolicy)"],
                                capture_output=True, text=True, timeout=120, env=ps_env())
         except (OSError, subprocess.TimeoutExpired) as e:
             out.append((exe, None, f"{type(e).__name__}: {e}"))
             continue
-        lines = [line.strip() for line in r.stdout.splitlines() if line.strip()]
-        # Without the policy line the profile is still set up, and the policy is left alone
-        if lines and lines[0].lower().endswith(".ps1"):
-            out.append((exe, lines[0], lines[1] if len(lines) > 1 else "unknown"))
-        else:
+        got = dict(line.strip().split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if "docs" not in got:
             why = next((line.strip() for line in (r.stderr + r.stdout).splitlines() if line.strip()), f"exit code {r.returncode}")
             out.append((exe, None, why[:200]))
+            continue
+        docs = got["docs"] or os.path.join(HOME, "Documents")
+        # Without the policy, as when Get-ExecutionPolicy fails, the profile is still set up and the policy is left alone
+        out.append((exe, os.path.join(docs, PS_PROFILE_DIRS[exe], "Microsoft.PowerShell_profile.ps1"), got.get("policy") or "unknown"))
     return out
 
 
