@@ -94,3 +94,7 @@ jobs:
           & $acm upgrade --no-pull
           if ($LASTEXITCODE) { throw "acm upgrade failed" }
           & $acm version
+      - name: Debug Windows PowerShell profile lookup
+        shell: pwsh
+        run: |
+          python -X utf8 -c "import subprocess as s; r = s.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', '[Console]::OutputEncoding = [Text.Encoding]::UTF8; $PROFILE.CurrentUserCurrentHost; Get-ExecutionPolicy'], capture_output=True, text=True); print(repr(r))"
