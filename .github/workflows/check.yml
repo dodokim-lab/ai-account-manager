@@ -41,3 +41,22 @@ jobs:
           swiftc -parse-as-library -swift-version 5 \
             -target arm64-apple-macos14.0 \
             -o "$RUNNER_TEMP/ACM" app/Sources/*.swift
+  # Native Windows support is partial (docs/platforms.md). Tests for what Windows lacks, such as the shell scripts,
+  # tmux, and signals, are skipped there, and tests for the Windows branches run only there
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Python syntax
+        run: python -m py_compile bin/acm
+      # Windows has no time zone database. acm falls back to local time without it, but the tests read Asia/Seoul.
+      # Only the tests use this package
+      - name: Time zone data for the tests
+        run: python -m pip install --disable-pip-version-check tzdata
+      - name: Unit tests
+        run: python -m unittest discover -s tests

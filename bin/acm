@@ -8,12 +8,11 @@ The weekly window counts headroom higher as its reset gets closer, because what 
 Usage comes from the statusline record or that account's Claude Code `claude -p /usage`, whichever is newer.
 acm never reads or moves login tokens.
 """
-import fcntl
+import contextlib
 import glob
 import json
 import os
 import re
-import selectors
 import shlex
 import shutil
 import signal
@@ -26,6 +25,15 @@ try:
     import termios
 except ImportError:  # not on Windows
     termios = None
+# File locks: flock on macOS and Linux, msvcrt on Windows
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 from queue import Empty, Queue
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -42,11 +50,20 @@ VERIFIED_CLAUDE = "2.1.319"
 HOME = os.path.expanduser("~")
 # acm runs on macOS and Linux. Linux reads process details from /proc and keeps app settings under ~/.config
 LINUX = sys.platform.startswith("linux")
-# Where editors keep their user settings. On Linux this follows XDG_CONFIG_HOME
-APP_SUPPORT = (os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")) if LINUX \
-    else os.path.join(HOME, "Library", "Application Support")
+# Native Windows support is partial: the shell function, statusline wrapper, IDE plugins, publisher session, and limit handoff
+# are not there yet. See docs/platforms.md. Windows reads processes through kernel32 and links folders with junctions
+WINDOWS = os.name == "nt"
+# Where editors keep their user settings. On Linux this follows XDG_CONFIG_HOME, and on Windows it is %APPDATA%
+if WINDOWS:
+    APP_SUPPORT = os.environ.get("APPDATA") or os.path.join(HOME, "AppData", "Roaming")
+elif LINUX:
+    APP_SUPPORT = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+else:
+    APP_SUPPORT = os.path.join(HOME, "Library", "Application Support")
 # How to install tmux, shown when it is missing. Installing system packages on Linux needs root, so acm only names the command
 TMUX_INSTALL = "sudo apt install tmux, or your distribution's package manager" if LINUX else "brew install tmux"
+# Why the publisher session and anything else that needs tmux is off on Windows
+NO_TMUX_ON_WINDOWS = "the publisher session runs in tmux, which native Windows does not have. Run acm inside WSL 2 to collect artifacts"
 SHARED = os.path.join(HOME, ".claude")
 DEFAULT_CLAUDE_JSON = os.path.join(HOME, ".claude.json")
 STATE_DIR = os.environ.get("ACM_HOME", os.path.join(HOME, ".acm"))
@@ -182,6 +199,183 @@ def run_attached(cmd, **kw):
     return subprocess.run(cmd, **kw)
 
 
+
+# ---------- platform ----------
+# macOS and Linux share the POSIX calls. Each helper below adds what native Windows does in their place
+
+# How background children start. POSIX gives them their own session, so a signal sent to the terminal does not reach them
+# and stop_group can end everything they started. Windows has no sessions: a new process group keeps Ctrl+C away,
+# and CREATE_NO_WINDOW keeps a console window from opening for them
+BACKGROUND = {"creationflags": 0x00000200 | 0x08000000} if WINDOWS else {"start_new_session": True}
+
+
+@contextlib.contextmanager
+def file_lock(path):
+    """Hold an exclusive lock on path while the block runs. Other acm runs wait for it."""
+    with open(path, "w") as f:
+        if fcntl is not None:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield f
+            return
+        # msvcrt locks a byte range and gives up after about 10 seconds of retries, so keep trying to wait like flock.
+        # Locking past the end of an empty file is allowed
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError:
+                continue
+        try:
+            yield f
+        finally:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+
+
+def is_link(path):
+    """Whether path is a link. On Windows acm links folders with junctions, which os.path.islink does not report."""
+    if os.path.islink(path):
+        return True
+    if not WINDOWS:
+        return False
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, AttributeError):
+        return False
+
+
+def read_link(path):
+    """Where the link points. Windows returns junction targets with the long-path prefix, which is dropped here."""
+    target = os.readlink(path)
+    if WINDOWS and target.startswith("\\\\?\\"):
+        target = target[4:]
+    return target
+
+
+def same_path(a, b):
+    """Whether two paths name the same place as written. Windows paths are compared without case."""
+    norm = lambda p: os.path.normcase(os.path.normpath(p))
+    return norm(a) == norm(b)
+
+
+def make_link(src, dst):
+    """Make dst a link to src. Windows links a folder with a junction, which needs no admin rights.
+    A file needs a symbolic link, which Windows allows only with Developer Mode on or in an admin shell."""
+    if WINDOWS and os.path.isdir(src):
+        import _winapi
+        _winapi.CreateJunction(src, dst)
+        return
+    try:
+        os.symlink(src, dst)
+    except OSError as e:
+        if WINDOWS and getattr(e, "winerror", None) == 1314:
+            raise OSError(f"Windows allows file links only with Developer Mode on (Settings > System > For developers): {dst}") from e
+        raise
+
+
+def acm_command(*args):
+    """Command line that runs this acm again with args. Windows runs it in UTF-8 mode, as main would do anyway."""
+    return [sys.executable] + (["-X", "utf8"] if WINDOWS else []) + [os.path.abspath(__file__)] + list(args)
+
+
+def run_child(cmd, env=None):
+    """Run cmd in this console and return its exit code. Ctrl+C reaches every process on a Windows console, so acm ignores it
+    and leaves it to the child."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        return subprocess.run(cmd, env=env).returncode
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def become(path, argv, env=None):
+    """Replace acm with the command, as exec does. A path that is not absolute is looked up in PATH, env's PATH when env is given.
+    Windows has no exec: its os.exec* starts the command and ends acm at once, so the shell takes the console back while
+    the command still runs. There acm runs the command as a child that shares the console and exits with its exit code."""
+    if WINDOWS:
+        found = path if os.path.isabs(path) else shutil.which(path, path=(env if env is not None else os.environ).get("PATH"))
+        if not found:
+            raise FileNotFoundError(path)
+        sys.exit(run_child([found] + list(argv[1:]), env))
+    if env is None:
+        os.execv(path, argv) if os.path.isabs(path) else os.execvp(path, argv)
+    else:
+        os.execve(path, argv, env) if os.path.isabs(path) else os.execvpe(path, argv, env)
+
+
+def win_processes():
+    """{pid: (parent pid, executable name)} of every process on Windows, from a kernel32 snapshot. {} if it fails."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(Entry))
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return {}
+    entry = Entry()
+    entry.dwSize = ctypes.sizeof(Entry)
+    procs = {}
+    try:
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            procs[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), entry.szExeFile)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return procs
+
+
+def win_process_start(pid):
+    """When the Windows process started, in epoch seconds. None if it has ended or cannot be opened."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    k32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        # 259 is STILL_ACTIVE. An ended process can still be opened while something holds a handle to it
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        ticks = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        # FILETIME counts 100 ns steps from 1601-01-01
+        return ticks / 1e7 - 11644473600
+    finally:
+        k32.CloseHandle(handle)
+
+
+def exe_name(name):
+    """Executable name without the Windows .exe ending and in lower case there, as ps shows it on macOS and Linux."""
+    name = os.path.basename(name.strip())
+    if WINDOWS:
+        name = name.lower()
+        if name.endswith(".exe"):
+            name = name[:-4]
+    return name
+
+
 # ---------- account list ----------
 
 def load_accounts():
@@ -198,8 +392,7 @@ def update_accounts(change):
     """Re-read accounts.json under the lock, apply change, save, and return the updated content.
     Concurrent acm runs never overwrite each other's last, mode, label, publisher, or email with stale values."""
     os.makedirs(STATE_DIR, exist_ok=True)
-    with open(ACCOUNTS_LOCK, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(ACCOUNTS_LOCK):
         fresh = load_accounts()
         change(fresh)
         save_json(ACCOUNTS_FILE, fresh)
@@ -211,7 +404,16 @@ def save_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
-    os.replace(tmp, path)
+    for attempt in range(50):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows refuses to replace a file while another process has it open, as when another acm is reading it.
+            # That lasts only a moment, so try again
+            if not WINDOWS or attempt == 49:
+                raise
+            time.sleep(0.02)
 
 
 def read_json(path):
@@ -473,7 +675,9 @@ def claude_bin():
     found = shutil.which("claude")
     if found:
         return found
-    for cand in (os.path.join(HOME, ".local", "bin", "claude"), os.path.join(HOME, ".claude", "local", "claude"),
+    # The native installer puts claude.exe in ~/.local/bin on Windows too
+    for cand in ((os.path.join(HOME, ".local", "bin", "claude.exe"),) if WINDOWS else ()) + \
+                (os.path.join(HOME, ".local", "bin", "claude"), os.path.join(HOME, ".claude", "local", "claude"),
                  "/opt/homebrew/bin/claude", "/usr/local/bin/claude", "/usr/bin/claude"):
         if os.access(cand, os.X_OK):
             return cand
@@ -573,7 +777,7 @@ def start_token_refresh(acc):
     try:
         subprocess.Popen([claude_bin()] + TOKEN_REFRESH_ARGS, cwd=STATE_DIR, env=account_env(acc, "token-refresh"),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
+                         **BACKGROUND)
     except OSError:
         return False
     return True
@@ -630,9 +834,8 @@ def run_poll(data, names=None, force=False):
     Without names, Antigravity usage is read too when it is due."""
     os.makedirs(POLL_DIR, exist_ok=True)
     now = time.time()
-    with open(LOCK_FILE, "w") as lock:
+    with file_lock(LOCK_FILE):
         # Claim the share first so concurrent acm runs do not poll the same account twice
-        fcntl.flock(lock, fcntl.LOCK_EX)
         due = due_accounts(data, now, names, force)
         paths = [os.path.join(POLL_DIR, f"{name}.json") for name in due]
         agy = names is None and agy_due(now, force)
@@ -656,9 +859,9 @@ def refresh_usage(data, wait=False, names=None):
     if not due_accounts(data, now, names) and not (names is None and agy_due(now)):
         return []
     try:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "poll", "--quiet"], cwd=STATE_DIR,
+        subprocess.Popen(acm_command("poll", "--quiet"), cwd=STATE_DIR,
                          env=dict(detached_env(), ACM_HOME=STATE_DIR), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **BACKGROUND)
     except OSError:
         pass
     return []
@@ -715,15 +918,25 @@ def codex_bin():
     found = shutil.which("codex")
     if found:
         return found
-    for cand in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex", os.path.join(HOME, ".local", "bin", "codex"), "/usr/bin/codex"):
+    # npm puts codex.cmd in %APPDATA%\npm on Windows
+    for cand in ((os.path.join(APP_SUPPORT, "npm", "codex.cmd"),) if WINDOWS else ()) + \
+                ("/opt/homebrew/bin/codex", "/usr/local/bin/codex", os.path.join(HOME, ".local", "bin", "codex"), "/usr/bin/codex"):
         if os.access(cand, os.X_OK):
             return cand
     return "codex"
 
 
 def stop_group(p):
-    """End a process started with start_new_session and every child it started. The group id is the pid.
+    """End a process started with BACKGROUND and every child it started. On POSIX the group id is the pid.
+    Windows has no process groups to signal, so taskkill ends the process tree.
     A process that already exited is still waited for, so it does not stay behind as a zombie."""
+    if WINDOWS:
+        quick_run(["taskkill", "/F", "/T", "/PID", str(p.pid)])
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(p.pid, sig)
@@ -743,7 +956,7 @@ def codex_rpc(acc, requests, timeout=CODEX_RPC_TIMEOUT):
     env["ACM_ROLE"] = "poll"
     try:
         p = subprocess.Popen([codex_bin(), "app-server"], cwd=STATE_DIR, env=env, stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, **BACKGROUND)
     except OSError:
         return {}, "could not start codex"
     lines = Queue()
@@ -935,7 +1148,10 @@ AGY_SIGNED_OUT_RETRY = 6 * 3600.0
 
 
 def agy_bin():
-    """The agy executable, or None if it is not installed."""
+    """The agy executable, or None if it is not installed. None on Windows for now: a signed-out agy opens the sign-in page,
+    and the shim that stops that during a background poll is a POSIX shell script."""
+    if WINDOWS:
+        return None
     found = shutil.which("agy")
     if found:
         return found
@@ -1001,28 +1217,40 @@ def run_agy():
     env.update(ACM_ROLE="poll", BROWSER="true", PATH=agy_shim() + os.pathsep + env.get("PATH", "/usr/bin:/bin"))
     try:
         p = subprocess.Popen([binary] + AGY_ARGS, cwd=STATE_DIR, env=env, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **BACKGROUND)
     except OSError:
         return b"", "could not start agy"
     out, why = b"", None
     deadline = time.time() + POLL_TIMEOUT
-    try:
-        with selectors.DefaultSelector() as sel:
-            sel.register(p.stdout, selectors.EVENT_READ)
-            while True:
-                left = deadline - time.time()
-                if left <= 0:
-                    why = "agy /usage did not respond"
-                    break
-                if not sel.select(left):
-                    continue
+    # A thread reads the output, since Windows cannot wait on a pipe with select
+    chunks = Queue()
+
+    def pump():
+        while True:
+            try:
                 chunk = os.read(p.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                out += chunk
-                if AGY_SIGN_IN in out:
-                    why = AGY_SIGNED_OUT
-                    break
+            except OSError:
+                chunk = b""
+            chunks.put(chunk)
+            if not chunk:
+                return
+    threading.Thread(target=pump, daemon=True).start()
+    try:
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                why = "agy /usage did not respond"
+                break
+            try:
+                chunk = chunks.get(timeout=left)
+            except Empty:
+                continue
+            if not chunk:
+                break
+            out += chunk
+            if AGY_SIGN_IN in out:
+                why = AGY_SIGNED_OUT
+                break
     finally:
         stop_group(p)
         p.stdout.close()
@@ -1095,7 +1323,10 @@ def proc_env(pid):
 def proc_info(pid):
     """(argv, environment). None if it cannot be read, such as another user's process.
     ps eww joins arguments and environment with single spaces, so a KEY=value argument or a path with spaces cannot be told apart from the environment.
-    macOS KERN_PROCARGS2 returns argc, the executable path, argv, and the environment separated by NUL."""
+    macOS KERN_PROCARGS2 returns argc, the executable path, argv, and the environment separated by NUL.
+    Windows keeps them in the other process's memory, which acm does not read, so it is always None there."""
+    if WINDOWS:
+        return None
     if sys.platform.startswith("linux"):
         try:
             with open(f"/proc/{pid}/environ", "rb") as f:
@@ -1136,8 +1367,11 @@ def proc_info(pid):
 
 
 def session_cwds(pids):
-    """{pid: working folder}. Linux reads the /proc link. macOS asks lsof, since it has no /proc."""
+    """{pid: working folder}. Linux reads the /proc link. macOS asks lsof, since it has no /proc.
+    Windows keeps it in the other process's memory, so no folder is known there."""
     cwds = {}
+    if WINDOWS:
+        return cwds
     if LINUX:
         for pid in pids:
             try:
@@ -1155,27 +1389,70 @@ def session_cwds(pids):
     return cwds
 
 
-def running_sessions(data, with_cwd=True):
-    """Top-level claude and codex processes running on this Mac, with their account and working folder."""
-    out = quick_run(["ps", "-axo", "pid=,ppid=,uid=,etime=,comm="])
+def process_table():
+    """{pid: (parent pid, seconds running, executable name)} of this user's processes.
+    Windows lists every process in the snapshot and gives the running time only for claude and codex, the ones asked about."""
     procs = {}
+    if WINDOWS:
+        now = time.time()
+        for pid, (ppid, exe) in win_processes().items():
+            name = exe_name(exe)
+            started = win_process_start(pid) if name in SESSION_KINDS else None
+            procs[pid] = (ppid, int(now - started) if started else 0, name)
+        return procs
+    out = quick_run(["ps", "-axo", "pid=,ppid=,uid=,etime=,comm="])
     uid = os.getuid()
     for line in out.splitlines():
         parts = line.split(None, 4)
         # Another user's claude has an unreadable environment and has nothing to do with this user's accounts
         if len(parts) == 5 and parts[2] == str(uid):
-            procs[int(parts[0])] = (int(parts[1]), parts[3], os.path.basename(parts[4]))
-    kinds = {"claude": "claude", "claude.exe": "claude", "codex": "codex"}
-    kind = lambda pid: kinds.get(procs[pid][2]) if pid in procs else None
+            procs[int(parts[0])] = (int(parts[1]), parse_etime(parts[3]), exe_name(parts[4]))
+    return procs
+
+
+# Executable names of sessions, and the tool each one runs
+SESSION_KINDS = {"claude": "claude", "claude.exe": "claude", "codex": "codex"}
+
+
+def registered_owner(pid, procs, owners, depth=6):
+    """The account whose acm run started pid, found by walking up its parents. Windows only: there acm stays the parent
+    of the session it starts, and it records its own pid under RUN_DIR. None if no parent is recorded."""
+    for _ in range(depth):
+        if pid in owners:
+            return owners[pid]
+        if pid not in procs:
+            return None
+        pid = procs[pid][0]
+    return None
+
+
+def run_owners():
+    """{pid: account} of acm runs recorded under RUN_DIR."""
+    owners = {}
+    try:
+        names = os.listdir(RUN_DIR)
+    except OSError:
+        return owners
+    for name in names:
+        for pid in registered_pids(name):
+            owners[pid] = name
+    return owners
+
+
+def running_sessions(data, with_cwd=True):
+    """Top-level claude and codex processes running on this Mac, with their account and working folder."""
+    procs = process_table()
+    kind = lambda pid: SESSION_KINDS.get(procs[pid][2]) if pid in procs else None
     pids = [pid for pid in procs if kind(pid) and kind(procs[pid][0]) != kind(pid)]
     # If the environment cannot be read, keep None. Treating it as empty would miscount it as the default account with no CLAUDE_CONFIG_DIR
     infos = {pid: proc_info(pid) for pid in pids}
     if not pids:
         return []
     cwds = session_cwds(pids) if with_cwd else {}
+    owners = run_owners() if WINDOWS else {}
 
     sessions = []
-    for pid in sorted(pids, key=lambda p: parse_etime(procs[p][1])):
+    for pid in sorted(pids, key=lambda p: procs[p][1]):
         argv, env = infos[pid] or ([], None)
         if env is not None and env.get("ACM_ROLE") in BACKGROUND_ROLES:
             continue
@@ -1183,7 +1460,18 @@ def running_sessions(data, with_cwd=True):
         # Things codex leaves running in the background, such as the app-server daemon, are not sessions
         if tool == "codex" and any(a in CODEX_BACKGROUND_ARGS for a in argv[1:]):
             continue
-        if env is None:
+        via = "acm" if env and ("ACM_CODEX_ACCOUNT" if tool == "codex" else "ACM_ACCOUNT") in env else tool
+        if WINDOWS:
+            # Without the environment, the account comes from the acm run that started the session
+            owner = registered_owner(pid, procs, owners)
+            # acm starts its background claude and codex (polls, token refresh) straight from Python without recording them.
+            # A session the user starts has a shell or a recorded acm run above it
+            if owner is None and procs.get(procs[pid][0], (0, 0, ""))[2].startswith("python"):
+                continue
+            ok = owner in data["accounts"] and tool_of(data["accounts"][owner]) == tool
+            name = owner if ok else None
+            via = "acm" if owner else tool
+        elif env is None:
             name = None
         else:
             name = session_account(data, env) if tool == "claude" else codex_session_account(data, env)
@@ -1193,8 +1481,8 @@ def running_sessions(data, with_cwd=True):
             "account": name,
             "label": account_label(name, data["accounts"][name]) if name else None,
             "cwd": cwds.get(pid),
-            "elapsed_s": parse_etime(procs[pid][1]),
-            "via": "acm" if env and ("ACM_CODEX_ACCOUNT" if tool == "codex" else "ACM_ACCOUNT") in env else tool,
+            "elapsed_s": procs[pid][1],
+            "via": via,
         })
     return sessions
 
@@ -1287,13 +1575,20 @@ def status_snapshot(data):
 
 
 def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.lower()
+    if WINDOWS:
+        # os.kill on Windows ends the process instead of checking it, so look it up in the snapshot.
+        # acm stays the parent of the session there, as Python
+        if win_process_start(pid) is None:
+            return False
+        out = exe_name(win_processes().get(pid, (0, ""))[1])
+    else:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            pass
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True).stdout.lower()
     # acm right before exec is still Python
     return "claude" in out or "codex" in out or "python" in out
 
@@ -1597,6 +1892,8 @@ def pick(data, mode, model=None, exclude=(), strict=False, tool="claude"):
 def claude_pids():
     """claude processes this user started. Counts the publisher session, sessions started outside acm, and child processes too.
     Other users' claude does not use this user's shared folder, so it is not counted."""
+    if WINDOWS:
+        return [pid for pid, (_, _, name) in process_table().items() if name == "claude"]
     out = quick_run(["ps", "-axo", "pid=,uid=,comm="])
     pids = []
     for line in out.splitlines():
@@ -1613,9 +1910,9 @@ def relocate_shared(fix=False):
     for entry in RELOCATED:
         src = os.path.join(SHARED, entry)
         store = os.path.join(STORE_DIR, entry)
-        if os.path.islink(src):
-            if os.path.realpath(src) != os.path.realpath(store):
-                problems.append(f"~/.claude/{entry} points to {os.readlink(src)}. acm uses {store}")
+        if is_link(src):
+            if not same_path(os.path.realpath(src), os.path.realpath(store)):
+                problems.append(f"~/.claude/{entry} points to {read_link(src)}. acm uses {store}")
             continue
         if not os.path.isdir(src):
             continue
@@ -1636,7 +1933,7 @@ def relocate_shared(fix=False):
         except OSError as e:
             problems.append(f"Could not move ~/.claude/{entry} to {store}: {e}")
             continue
-        os.symlink(store, src)
+        make_link(store, src)
         problems.append(f"Moved ~/.claude/{entry} to {store} and linked it")
     return problems
 
@@ -1658,9 +1955,9 @@ def sync_links(name, acc, fix=False):
             continue
         src = os.path.join(SHARED, entry)
         dst = os.path.join(d, entry)
-        if os.path.islink(dst):
-            if os.readlink(dst) != src:
-                problems.append(f"{name}: {entry} points elsewhere ({os.readlink(dst)})")
+        if is_link(dst):
+            if not same_path(read_link(dst), src):
+                problems.append(f"{name}: {entry} points elsewhere ({read_link(dst)})")
             continue
         if os.path.lexists(dst):
             # A real file sits where the link should be (made before linking, or replaced by an atomic write)
@@ -1668,13 +1965,21 @@ def sync_links(name, acc, fix=False):
                 park = os.path.join(d, ".acm-drift", f"{entry}.{int(time.time())}")
                 os.makedirs(os.path.dirname(park), exist_ok=True)
                 os.rename(dst, park)
-                os.symlink(src, dst)
+                link_into(name, entry, src, dst, problems)
                 problems.append(f"{name}: moved {entry} to {park} and linked it. Merge its content into ~/.claude if needed")
             else:
                 problems.append(f"{name}: {entry} is a real file, not a link (`acm sync --fix`)")
             continue
-        os.symlink(src, dst)
+        link_into(name, entry, src, dst, problems)
     return problems
+
+
+def link_into(name, entry, src, dst, problems):
+    """Link one shared item into an account folder. A link Windows refuses becomes a problem to report, not a crash."""
+    try:
+        make_link(src, dst)
+    except OSError as e:
+        problems.append(f"{name}: could not link {entry} ({e})")
 
 
 def sync_codex_links(name, acc, fix=False):
@@ -1694,9 +1999,9 @@ def sync_codex_links(name, acc, fix=False):
             continue
         src = os.path.join(CODEX_ROOT, entry)
         dst = os.path.join(d, entry)
-        if os.path.islink(dst):
-            if os.readlink(dst) != src:
-                problems.append(f"{name}: {entry} points elsewhere ({os.readlink(dst)})")
+        if is_link(dst):
+            if not same_path(read_link(dst), src):
+                problems.append(f"{name}: {entry} points elsewhere ({read_link(dst)})")
             continue
         if os.path.lexists(dst):
             if fix:
@@ -1707,12 +2012,12 @@ def sync_codex_links(name, acc, fix=False):
                 for suffix in CODEX_TRANSIENT:
                     if os.path.lexists(dst + suffix):
                         os.rename(dst + suffix, park + suffix)
-                os.symlink(src, dst)
+                link_into(name, entry, src, dst, problems)
                 problems.append(f"{name}: moved {entry} to {park} and linked it to ~/.codex")
             else:
                 problems.append(f"{name}: {entry} is a real file, not a link (`acm sync --fix`)")
             continue
-        os.symlink(src, dst)
+        link_into(name, entry, src, dst, problems)
     # Not a problem to fix, so only report it instead of adding it to the list
     if mirror_hook_trust(acc):
         info(f"{name}: wrote the hooks trusted in ~/.codex to config.toml as trusted for this account too")
@@ -1740,7 +2045,7 @@ def mirror_hook_trust(acc):
     real = os.path.realpath
     for entry in ("hooks.json", "config.toml"):
         mine = os.path.join(d, entry)
-        if not os.path.islink(mine) or real(mine) != real(os.path.join(CODEX_ROOT, entry)):
+        if not is_link(mine) or not same_path(real(mine), real(os.path.join(CODEX_ROOT, entry))):
             return False
     # Even if root's config.toml is a link to somewhere like dotfiles, write to its target so the link does not turn into a real file
     path = real(os.path.join(CODEX_ROOT, "config.toml"))
@@ -1852,7 +2157,7 @@ def unregistered_codex_dirs(data):
     for d in sorted(glob.glob(os.path.join(HOME, ".codex-*"))):
         name = os.path.basename(d)[len(".codex-"):]
         # Pick only folders that finished sign-in, so a folder like ~/.codex-backup is not taken as an account and its files are not moved
-        if os.path.isdir(d) and not os.path.islink(d) and os.path.realpath(d) not in known and ACCOUNT_ID_RE.fullmatch(name) \
+        if os.path.isdir(d) and not is_link(d) and os.path.realpath(d) not in known and ACCOUNT_ID_RE.fullmatch(name) \
                 and os.path.exists(os.path.join(d, "auth.json")):
             out.append((name, d))
     return out
@@ -2223,6 +2528,10 @@ def write_statusline_settings(settings, text, new_text):
 
 
 def cmd_install_statusline(data, args):
+    if WINDOWS:
+        # acm-statusline is a POSIX shell script. Without it, usage comes only from the /usage poll
+        print("The statusline wrapper does not run on native Windows yet, so it was not installed. Usage comes from polling /usage")
+        return
     settings = os.path.join(SHARED, "settings.json")
     text = read_statusline_settings(settings)
     cur = (json.loads(text or "{}").get("statusLine") or {}).get("command")
@@ -2270,8 +2579,9 @@ PUBLISHER_WATCH_LOG = os.path.join(PUBLISHER_DIR, "watch.log")
 # Local files the publisher session reads and publishes live only under this folder. Other sessions stage files here with acm publisher check <file>.
 # The publisher session handles other sessions' messages without asking, so a hook keeps it from reading sensitive files even if a prompt-injected session sends them
 PUBLISHER_INBOX = os.path.join(PUBLISHER_DIR, "inbox")
-# Where Claude Code keeps each session's scratchpad. Existing artifacts the publisher session fetches with Artifact read land here
-CLAUDE_TMP = f"/tmp/claude-{os.getuid()}"
+# Where Claude Code keeps each session's scratchpad. Existing artifacts the publisher session fetches with Artifact read land here.
+# None on Windows, where the publisher session does not run, so the guard allows nothing there
+CLAUDE_TMP = None if WINDOWS else f"/tmp/claude-{os.getuid()}"
 # Files that can be staged in inbox. Only artifact pages and the web files those pages use
 STAGE_EXTS = frozenset((".html", ".htm", ".md", ".css", ".js", ".mjs", ".json", ".svg", ".png", ".jpg", ".jpeg",
                         ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".mp4", ".webm", ".mp3",
@@ -2379,6 +2689,9 @@ def publisher_exec(args):
 
 def publisher_startable():
     """Only checks whether the publisher session can start. What starts it is acm publisher check, right before a publish is handed off."""
+    if WINDOWS:
+        info(f"Artifact collection is off: {NO_TMUX_ON_WINDOWS}")
+        return False
     if not shutil.which("tmux"):
         info(f"The publisher session runs inside tmux. Install it with {TMUX_INSTALL}")
         return False
@@ -2696,7 +3009,7 @@ def publisher_guard_problem(event):
         return None
     cwd = event.get("cwd") or PUBLISHER_DIR
     inbox = os.path.realpath(PUBLISHER_INBOX)
-    scratch_root = os.path.realpath(CLAUDE_TMP)
+    scratch_root = os.path.realpath(CLAUDE_TMP) if CLAUDE_TMP else None
     sid = str(event.get("session_id") or "")
     inbox_real = inbox_ok()
 
@@ -2710,7 +3023,7 @@ def publisher_guard_problem(event):
         for base in bases:
             real = os.path.realpath(os.path.join(base, path))
             if not ((inbox_real and under(real, inbox))
-                    or (sid and under(real, scratch_root) and sid in real.split(os.sep))):
+                    or (sid and scratch_root and under(real, scratch_root) and sid in real.split(os.sep))):
                 return False
         return True
 
@@ -2814,6 +3127,8 @@ def publisher_settings():
 
 def cmd_publisher(data, args):
     sub = args[0] if args else "status"
+    if WINDOWS:
+        die(f"Artifact collection is not available on native Windows: {NO_TMUX_ON_WINDOWS}")
     enabled, name = publisher_conf(data)
     if sub == "on":
         set_publisher(data, enabled=True, account=name)
@@ -3179,10 +3494,15 @@ def hook_stop_failure(event, env=None):
 def claude_ancestor(start=None, depth=6):
     """(pid, parent pid) of the nearest claude process above this one. Hooks run under claude, sometimes through a shell. None if not found."""
     pid = start or os.getppid()
+    procs = win_processes() if WINDOWS else None
     for _ in range(depth):
         if pid <= 1:
             return None
-        out = quick_run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).strip().split(None, 1)
+        if procs is not None:
+            ppid, exe = procs.get(pid, (0, ""))
+            out = [str(ppid), exe_name(exe)] if pid in procs else []
+        else:
+            out = quick_run(["ps", "-o", "ppid=,comm=", "-p", str(pid)]).strip().split(None, 1)
         if len(out) != 2 or not out[0].isdigit():
             return None
         if os.path.basename(out[1].strip()) in ("claude", "claude.exe"):
@@ -3578,6 +3898,9 @@ def write_settings_json(path, obj):
 
 
 def setup_resume_hook(run):
+    if WINDOWS:
+        run.skip("moving a session at its limit is not available on native Windows yet. Continue on another account with acm resume")
+        return
     if not has_extra_accounts(load_accounts()):
         run.skip("only one account, so there is no other account to continue on")
         return
@@ -3722,6 +4045,9 @@ def read_text(path):
 
 
 def setup_shell(run):
+    if WINDOWS:
+        run.skip("the PowerShell function that sends claude and codex through acm is not ready yet. Start sessions with acm claude and acm codex")
+        return
     rc = shell_rc()
     text = read_text(rc)
     short = rc.replace(HOME, "~")
@@ -3746,6 +4072,9 @@ def setup_shell(run):
 
 
 def setup_tmux(run):
+    if WINDOWS:
+        run.skip(NO_TMUX_ON_WINDOWS)
+        return
     if shutil.which("tmux"):
         run.ok("tmux found (used only to run the publisher session in the background. Your terminal does not need to be tmux)")
         return
@@ -3762,6 +4091,9 @@ def setup_tmux(run):
 
 
 def jetbrains_running():
+    if WINDOWS:
+        # The launchers are idea64.exe and the like there
+        return any(name.rstrip("64") in JETBRAINS_LAUNCHERS for _, _, name in process_table().values())
     out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True).stdout
     # macOS shows the full path inside the app bundle. Linux shows only the launcher name, such as idea
     return any((LINUX or ".app/Contents/MacOS/" in line) and os.path.basename(line.strip()) in JETBRAINS_LAUNCHERS
@@ -4001,6 +4333,9 @@ def setup_vscode(run):
 
 
 def setup_ide(run):
+    if WINDOWS:
+        run.skip("IDE plugins do not go through acm on native Windows yet")
+        return
     setup_jetbrains(run)
     setup_vscode(run)
 
@@ -4015,7 +4350,7 @@ def next_account_id(data, tool="claude"):
 
 def login_account(name):
     """Start claude auth login for that account. It ends only after a person finishes the browser sign-in."""
-    run_attached([sys.executable, os.path.abspath(__file__), "-a", name, "auth", "login"])
+    run_attached(acm_command("-a", name, "auth", "login"))
     return account_email(load_accounts()["accounts"][name])
 
 
@@ -4110,6 +4445,9 @@ def setup_codex(run):
 
 
 def setup_publisher(run):
+    if WINDOWS:
+        run.skip(f"artifact collection is off: {NO_TMUX_ON_WINDOWS}")
+        return
     data = load_accounts()
     if not has_extra_accounts(data):
         run.skip("only one account, so artifact collection is not needed")
@@ -4282,6 +4620,9 @@ def doctor_agy(run):
 
 
 def doctor_statusline(run, data, sessions):
+    if WINDOWS:
+        run.skip("the statusline wrapper does not run on native Windows yet, so usage comes from polling /usage")
+        return
     settings = read_json(os.path.join(SHARED, "settings.json"))
     command = ((settings if isinstance(settings, dict) else {}).get("statusLine") or {}).get("command")
     wrapped, inner = statusline_parts(command)
@@ -4339,7 +4680,7 @@ def doctor_accounts(run, data):
     except OSError:
         entries = []
     suspects = [e for e in entries if not per_account(e)
-                and not os.path.islink(os.path.join(SHARED, e)) and any(h in e.lower() for h in ACCOUNT_HINTS)]
+                and not is_link(os.path.join(SHARED, e)) and any(h in e.lower() for h in ACCOUNT_HINTS)]
     for e in suspects:
         run.left(f"~/.claude/{e} may need to stay per account. If so, add it to PER_ACCOUNT")
 
@@ -4358,6 +4699,9 @@ def doctor_env(run):
 
 
 def doctor_publisher(run, data):
+    if WINDOWS:
+        run.skip(f"artifact collection is off: {NO_TMUX_ON_WINDOWS}")
+        return
     enabled, name = publisher_conf(data)
     if not enabled:
         run.skip("artifact collection is off")
@@ -4411,6 +4755,8 @@ def cmd_version(data, args):
 
 def cmd_upgrade(data, args):
     """Pull the installed repository with git pull and run install.sh again."""
+    if WINDOWS:
+        die("acm upgrade needs install.sh, which does not run on native Windows yet. Pull the repository and copy bin/acm again")
     inst = read_json(INSTALL_FILE) or {}
     src = inst.get("source")
     if not src or not os.path.isfile(os.path.join(src, "install.sh")):
@@ -4593,9 +4939,8 @@ def launch(data, argv, binary=None, reason=None, tool=None):
         remember_emails(data)
         # Polling runs in the background without waiting. Accounts without a session do not gain usage, so values a few minutes old are fine for the pick
         refresh_usage(data)
-    with open(LOCK_FILE, "w") as lock:
+    with file_lock(LOCK_FILE):
         # Bundle the pick and the registration so sessions started at the same time do not pile onto one account
-        fcntl.flock(lock, fcntl.LOCK_EX)
         data = load_accounts()
         remember_emails(data)
         if forced:
@@ -4613,7 +4958,7 @@ def launch(data, argv, binary=None, reason=None, tool=None):
                 info(p)
         run = os.path.join(RUN_DIR, name)
         os.makedirs(run, exist_ok=True)
-        # After exec, this pid becomes claude itself
+        # After exec, this pid becomes claude itself. On Windows acm stays as its parent, and the session is found through it
         open(os.path.join(run, str(os.getpid())), "w").close()
 
     env = session_env(data, name)
@@ -4634,14 +4979,14 @@ def launch(data, argv, binary=None, reason=None, tool=None):
         found = shutil.which("claude", path=env.get("PATH")) or claude_bin()
         sys.exit(supervise(data, name, [found] + argv, env, carried))
     if binary:
-        os.execve(binary, [binary] + argv, env)
+        become(binary, [binary] + argv, env)
     try:
-        os.execvpe("claude", ["claude"] + argv, env)
+        become("claude", ["claude"] + argv, env)
     except FileNotFoundError:
         found = claude_bin()
         if found == "claude":
             die("Could not find the claude executable in PATH")
-        os.execve(found, [found] + argv, env)
+        become(found, [found] + argv, env)
 
 
 def launch_codex(data, argv, forced, mode, reason=None):
@@ -4654,12 +4999,11 @@ def launch_codex(data, argv, forced, mode, reason=None):
     if not forced and argv and argv[0] in CODEX_PASSTHROUGH:
         # A subcommand that needs no account pick. Sign-in names the account explicitly with acm -a <account> login
         found = codex_bin()
-        os.execv(found, [found] + argv) if os.path.isabs(found) else os.execvp(found, [found] + argv)
+        become(found, [found] + argv)
     if not forced and mode == "usage":
         remember_emails(data)
         refresh_usage(data)
-    with open(LOCK_FILE, "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(LOCK_FILE):
         data = load_accounts()
         if forced:
             name, why = resolve(data, forced, "codex"), reason or "specified"
@@ -4687,7 +5031,7 @@ def launch_codex(data, argv, forced, mode, reason=None):
     found = codex_bin()
     if found == "codex" and not shutil.which("codex"):
         die("Could not find the codex executable in PATH")
-    os.execve(found, [found] + argv, env) if os.path.isabs(found) else os.execvpe(found, [found] + argv, env)
+    become(found, [found] + argv, env)
 
 
 def tools_available(data):
@@ -4742,7 +5086,7 @@ def launch_plain(argv, binary, err, tool=None):
     while argv and argv[0] in ACM_OPTIONS:
         argv = argv[2:] if argv[0] in ("-a", "--acc") else argv[1:]
     found = codex_bin() if tool == "codex" else (binary or claude_bin())
-    os.execv(found, [found] + argv) if os.path.isabs(found) else os.execvp(found, [found] + argv)
+    become(found, [found] + argv)
 
 
 def forced_tool(data, argv):
@@ -4775,11 +5119,15 @@ def safe_launch(argv, binary=None, tool=None):
 
 def main():
     argv = sys.argv[1:]
+    # Without UTF-8 mode, Python on Windows reads and writes text in the system code page. That garbles non-ASCII labels in
+    # accounts.json and the output of claude and codex, so acm runs itself again in UTF-8 mode there
+    if WINDOWS and not sys.flags.utf8_mode:
+        sys.exit(run_child(acm_command(*argv)))
     # Called as claudeProcessWrapper by a VS Code family extension. The first argument is the claude inside the extension
     if argv and bundled_claude(argv[0]):
         binary, rest = argv[0], argv[1:]
         if rest and rest[0] in PASSTHROUGH:
-            os.execv(binary, [binary] + rest)
+            become(binary, [binary] + rest)
         safe_launch(rest, binary)
         return
     if argv and argv[0] in ("help", "-h", "--help"):

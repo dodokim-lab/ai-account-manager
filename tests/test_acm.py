@@ -22,6 +22,9 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WINDOWS = os.name == "nt"
+# For tests that need a POSIX shell, tmux, ps, or signals. On native Windows acm leaves those features off
+posix_only = unittest.skipIf(WINDOWS, "needs POSIX")
 ACM = os.path.join(ROOT, "bin", "acm")
 STATUSLINE = os.path.join(ROOT, "bin", "acm-statusline")
 SEOUL = ZoneInfo("Asia/Seoul")
@@ -47,6 +50,25 @@ def seoul(*args):
     return datetime(*args, tzinfo=SEOUL).timestamp()
 
 
+def write_command(bindir, name, source):
+    """Put a fake command written in Python into bindir. POSIX runs it through a shebang line.
+    Windows finds commands by extension, so a .cmd file there runs the .py file next to it."""
+    os.makedirs(bindir, exist_ok=True)
+    if WINDOWS:
+        script = os.path.join(bindir, name + ".py")
+        with open(script, "w") as f:
+            f.write(source)
+        path = os.path.join(bindir, name + ".cmd")
+        with open(path, "w") as f:
+            f.write(f'@"{sys.executable}" "%~dp0{name}.py" %*\n')
+        return path
+    path = os.path.join(bindir, name)
+    with open(path, "w") as f:
+        f.write(f"#!{sys.executable}\n" + source)
+    os.chmod(path, 0o755)
+    return path
+
+
 class AcmCase(unittest.TestCase):
     """Reload acm with a fake HOME and ACM_HOME."""
 
@@ -56,6 +78,8 @@ class AcmCase(unittest.TestCase):
         os.makedirs(os.path.join(self.home, ".claude"))
         self.env_backup = dict(os.environ)
         os.environ["HOME"] = self.home
+        # Python on Windows takes the home folder from USERPROFILE
+        os.environ["USERPROFILE"] = self.home
         os.environ["ACM_HOME"] = os.path.join(self.home, ".acm")
         for key in ("ANTHROPIC_MODEL", "ACM_POLL_INTERVAL", "ACM_USAGE_BAND"):
             os.environ.pop(key, None)
@@ -178,6 +202,7 @@ class AccountUsage(AcmCase):
         self.assertEqual([(s["short"], s["pct"]) for s in u["scoped"]], [("Fable", 50.0)])
 
 
+@posix_only
 class StatuslineWrapper(AcmCase):
     def run_statusline(self, payload):
         env = dict(os.environ, ACM_ACCOUNT="cl1", ACM_LABEL="t")
@@ -423,6 +448,7 @@ class Flags(AcmCase):
         self.assertEqual(add(["--", "--disallowedTools", "x"], "--disallowedTools", "A", ","),
                          ["--disallowedTools", "A", "--", "--disallowedTools", "x"])
 
+    @posix_only
     def test_bundled_claude(self):
         ext = os.path.join(self.tmp, ".vscode", "extensions", "anthropic.claude-code-2.1.316-darwin-arm64", "resources")
         os.makedirs(ext)
@@ -494,18 +520,14 @@ class Poll(AcmCase):
     def fake_claude(self, usage_text):
         """Fake claude that answers /usage with usage_text and records token refresh requests in calls."""
         bindir = os.path.join(self.tmp, "bin")
-        os.makedirs(bindir, exist_ok=True)
         self.calls = os.path.join(self.tmp, "calls")
-        script = f"""#!/bin/sh
-echo "$CLAUDE_CONFIG_DIR $ACM_ROLE $2" >> {self.calls}
-if [ "$2" = "/usage" ]; then
-  printf '%s' {json.dumps(json.dumps({"result": usage_text}))}
-fi
-"""
-        path = os.path.join(bindir, "claude")
-        with open(path, "w") as f:
-            f.write(script)
-        os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
+        write_command(bindir, "claude", f"""import json, os, sys
+arg = sys.argv[2] if len(sys.argv) > 2 else ""
+with open({self.calls!r}, "a") as f:
+    f.write(" ".join((os.environ.get("CLAUDE_CONFIG_DIR", ""), os.environ.get("ACM_ROLE", ""), arg)) + "\\n")
+if arg == "/usage":
+    sys.stdout.write(json.dumps({{"result": {usage_text!r}}}))
+""")
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
 
     def test_poll_reads_usage_through_claude(self):
@@ -551,7 +573,7 @@ class SharedFolders(AcmCase):
         projects = os.path.join(self.home, ".claude", "projects")
         os.makedirs(os.path.join(projects, "p"))
         problems = self.acm.relocate_shared(fix=True)
-        self.assertTrue(os.path.islink(projects))
+        self.assertTrue(self.acm.is_link(projects))
         self.assertEqual(os.path.realpath(projects), os.path.realpath(os.path.join(self.acm.STORE_DIR, "projects")))
         self.assertTrue(os.path.isdir(os.path.join(self.acm.STORE_DIR, "projects", "p")))
         self.assertTrue(any("and linked it" in p for p in problems))
@@ -568,9 +590,10 @@ class SharedFolders(AcmCase):
         self.assertEqual(self.acm.sync_links("cl2", cl2), [])
         for entry in ("daemon.lock", "daemon.status.json", "daemon.json"):
             self.assertFalse(os.path.lexists(os.path.join(cl2["dir"], entry)), entry)
-        self.assertTrue(os.path.islink(os.path.join(cl2["dir"], "settings.json")))
+        self.assertTrue(self.acm.is_link(os.path.join(cl2["dir"], "settings.json")))
 
 
+@posix_only
 class StatuslineInstall(AcmCase):
     """The original statusline command stays as the wrapper argument in settings.json, never in a separate unprotected file."""
 
@@ -645,6 +668,7 @@ class StatuslineInstall(AcmCase):
         self.assertEqual(run(shlex.quote(STATUSLINE)), "[t]\n")
 
 
+@posix_only
 class PublisherScope(AcmCase):
     """The publisher session handles only files under inbox and its own scratchpad."""
 
@@ -1209,6 +1233,7 @@ class Resume(AcmCase):
             f.write(answer + 'not json "assistant"\n["assistant"]\n{"type": "last-prompt"}\n')
         self.assertEqual(self.acm.limited_sessions(), [])
 
+    @posix_only
     def test_setup_adds_hook_beside_existing_and_undo_removes_only_ours(self):
         path = os.path.join(self.home, ".claude", "settings.json")
         theirs = {"hooks": {"StopFailure": [{"hooks": [{"type": "command", "command": "/x/cc-status"}]}]}, "theme": "dark"}
@@ -1225,6 +1250,7 @@ class Resume(AcmCase):
         self.assertEqual(self.acm.read_json(path), theirs)
 
 
+@posix_only
 class Handoff(Resume):
     """Compact before continuing, and acm staying as the parent of claude to move a session that stops at its limit."""
 
@@ -1593,6 +1619,7 @@ class StatusBeforeFirstRead(AcmCase):
             self.assertNotIn(bad, data["accounts"])
 
 
+@posix_only
 class Processes(AcmCase):
     """Session accounts are told apart by the environment the kernel hands out, not ps strings, and other users' claude is not counted."""
 
@@ -1690,6 +1717,7 @@ class AccountsFile(AcmCase):
         self.assertEqual((saved["mode"], saved["accounts"]["cl2"]["label"]), ("rr", "personal"))
 
 
+@posix_only
 class Upgrade(AcmCase):
     def test_output_stays_in_order_through_a_pipe(self):
         # acm prints "Pulling" before git pull. Through a pipe, that line used to come out after install.sh's output
@@ -1771,17 +1799,13 @@ class Resilience(AcmCase):
         def boom(data, argv, binary=None, **kw):
             raise RuntimeError("bug")
         self.acm.launch = boom
-        real_execv, real_execvp = os.execv, os.execvp
-        os.execv = lambda path, args: calls.append(("execv", path, args))
-        os.execvp = lambda path, args: calls.append(("execvp", path, args))
-        try:
-            self.acm.safe_launch(["-a", "cl2", "--rr", "-c"], "/x/claude")
-            self.acm.safe_launch(["-p", "hi"])
-        finally:
-            os.execv, os.execvp = real_execv, real_execvp
-        self.assertEqual(calls[0], ("execv", "/x/claude", ["/x/claude", "-c"]))
-        self.assertEqual(calls[1][2][1:], ["-p", "hi"])
+        self.acm.become = lambda path, args, env=None: calls.append((path, args))
+        self.acm.safe_launch(["-a", "cl2", "--rr", "-c"], "/x/claude")
+        self.acm.safe_launch(["-p", "hi"])
+        self.assertEqual(calls[0], ("/x/claude", ["/x/claude", "-c"]))
+        self.assertEqual(calls[1][1][1:], ["-p", "hi"])
 
+    @unittest.skipIf(WINDOWS, "Windows cannot delete the current folder")
     def test_launch_in_deleted_folder_says_so(self):
         gone = os.path.join(self.tmp, "gone")
         os.makedirs(gone)
@@ -1790,21 +1814,15 @@ class Resilience(AcmCase):
         # Guessing the model skips project settings instead of failing
         self.acm.session_model([])
         calls = []
-        real_execv, real_execvp, real_execvpe = os.execv, os.execvp, os.execvpe
-        os.execv = lambda path, args: calls.append(args)
-        os.execvp = lambda path, args: calls.append(args)
-        os.execvpe = lambda path, args, env: calls.append(args)
+        self.acm.become = lambda path, args, env=None: calls.append(args)
         err = io.StringIO()
-        try:
-            for argv in ([], ["-p", "hi"], ["-a", "cl1", "--resume", "abc"]):
-                with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
-                    self.acm.safe_launch(argv)
-            self.assertEqual(calls, [])
-            # A subcommand that needs no folder still reaches claude, without the fallback notice
-            with contextlib.redirect_stderr(err):
-                self.acm.safe_launch(["--version"])
-        finally:
-            os.execv, os.execvp, os.execvpe = real_execv, real_execvp, real_execvpe
+        for argv in ([], ["-p", "hi"], ["-a", "cl1", "--resume", "abc"]):
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+                self.acm.safe_launch(argv)
+        self.assertEqual(calls, [])
+        # A subcommand that needs no folder still reaches claude, without the fallback notice
+        with contextlib.redirect_stderr(err):
+            self.acm.safe_launch(["--version"])
         self.assertEqual(calls, [["claude", "--version"]])
         self.assertEqual(err.getvalue().count("The current folder no longer exists"), 3)
         self.assertNotIn("acm doctor", err.getvalue())
@@ -1822,8 +1840,7 @@ FREE_ACCOUNT = {"account": {"type": "chatgpt", "email": "me@example.com", "planT
                 "requiresOpenaiAuth": True, "workspaceRouting": {"chatgptAccountId": "acct-1"}}
 
 # Fake codex that answers account/read and account/rateLimits/read. Returns the CODEX_HOME folder name as the email local part
-FAKE_CODEX = r"""#!%(python)s
-import json, os, sys
+FAKE_CODEX = r"""import json, os, sys
 home = os.path.basename(os.environ.get("CODEX_HOME", "root"))
 if sys.argv[1:] != ["app-server"]:
     sys.exit(2)
@@ -1981,7 +1998,7 @@ class Codex(AcmCase):
         self.assertEqual(self.acm.sync_codex_links("cx2", acc), [])
         d = acc["dir"]
         for name in ("config.toml", "hooks.json", "sessions", "state_5.sqlite"):
-            self.assertEqual(os.readlink(os.path.join(d, name)), os.path.join(self.root, name))
+            self.assertTrue(self.acm.same_path(self.acm.read_link(os.path.join(d, name)), os.path.join(self.root, name)))
         for name in ("auth.json", "state_5.sqlite-wal", "app-server-daemon", "tmp"):
             self.assertFalse(os.path.lexists(os.path.join(d, name)), name)
         # When moving the DB of a folder in use, the WAL that is not merged yet moves along
@@ -2011,7 +2028,7 @@ class Codex(AcmCase):
         self.assertEqual(self.acm.sync_codex_links("cx2", acc), [])
         self.assertEqual(self.acm.sync_codex_links("cx2", acc, fix=True), [])
         for name in locks:
-            self.assertFalse(os.path.islink(os.path.join(acc["dir"], name)), name)
+            self.assertFalse(self.acm.is_link(os.path.join(acc["dir"], name)), name)
         self.assertFalse(os.path.lexists(os.path.join(acc["dir"], ".acm-drift")))
 
     def test_account_folder_is_made_even_without_root(self):
@@ -2045,13 +2062,9 @@ class Codex(AcmCase):
         def boom(data, argv, binary=None, **kw):
             raise RuntimeError("bug")
         self.acm.launch = boom
-        real = os.execv
-        os.execv = lambda path, args: calls.append((path, args))
-        try:
-            with contextlib.redirect_stderr(io.StringIO()):
-                self.acm.safe_launch(["-a", "cx2", "resume"])
-        finally:
-            os.execv = real
+        self.acm.become = lambda path, args, env=None: calls.append((path, args))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.acm.safe_launch(["-a", "cx2", "resume"])
         self.assertEqual(calls, [("/fake/codex", ["/fake/codex", "resume"])])
 
     def test_add_registers_root_and_adopts_logged_in_folder(self):
@@ -2070,7 +2083,7 @@ class Codex(AcmCase):
         self.assertEqual(data["accounts"]["work"], {"tool": "codex", "dir": work})
         self.assertNotIn("backup", data["accounts"])
         # history.jsonl that Codex made is moved aside, and the ~/.codex side is linked. Login data stays as is
-        self.assertTrue(os.path.islink(os.path.join(work, "history.jsonl")))
+        self.assertTrue(self.acm.is_link(os.path.join(work, "history.jsonl")))
         self.assertEqual(len(os.listdir(os.path.join(work, ".acm-drift"))), 1)
         with open(os.path.join(work, "auth.json")) as f:
             self.assertEqual(f.read(), "work")
@@ -2107,7 +2120,7 @@ class Codex(AcmCase):
         self.assertIn('trusted_hash = "sha256:old"', text)
         self.assertIn(f'[hooks.state."{mine3}:session_end:0:0"]', text)
         self.assertEqual(stat.S_IMODE(os.stat(conf).st_mode), 0o600)
-        self.assertTrue(os.path.islink(os.path.join(cx2["dir"], "config.toml")))
+        self.assertTrue(self.acm.is_link(os.path.join(cx2["dir"], "config.toml")))
         self.assertFalse(self.acm.mirror_hook_trust(cx2))
         # If config.toml is kept per account, nothing is written to the root file
         cx4 = {"tool": "codex", "dir": os.path.join(self.home, ".codex-cx4")}
@@ -2139,7 +2152,7 @@ class Codex(AcmCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.acm.sync_codex_links("cx2", cx2), [])
         # The link stays, and the write goes to the file it points to. Temp files are not linked into account folders
-        self.assertTrue(os.path.islink(conf))
+        self.assertTrue(self.acm.is_link(conf))
         self.assertFalse(os.path.lexists(os.path.join(cx2["dir"], ".acm-config.1.toml")))
         with open(real_conf) as f:
             text = f.read()
@@ -2190,11 +2203,7 @@ class Codex(AcmCase):
     def test_poll_reads_app_server_and_remembers_account(self):
         data = self.codex_accounts()
         bindir = os.path.join(self.tmp, "bin")
-        os.makedirs(bindir)
-        fake = os.path.join(bindir, "codex")
-        with open(fake, "w") as f:
-            f.write(FAKE_CODEX % {"python": sys.executable})
-        os.chmod(fake, 0o755)
+        write_command(bindir, "codex", FAKE_CODEX)
         os.environ["PATH"] = bindir + os.pathsep + os.environ.get("PATH", "")
         open(os.path.join(self.home, ".codex-cx2", "logged-out"), "w").close()
         self.assertEqual(sorted(self.acm.run_poll(data, force=True)), ["cl1", "cx1", "cx2"])
@@ -2266,24 +2275,20 @@ class Codex(AcmCase):
         class Exec(Exception):
             pass
 
-        def execve(path, args, env):
+        def become(path, args, env=None):
             calls.append((path, args, env))
             raise Exec()
-        real = os.execve
-        os.execve = execve
-        try:
-            with self.assertRaises(Exec):
-                self.acm.launch(data, ["-a", "cx2", "resume", "abc"])
-            with self.assertRaises(Exec):
-                self.acm.launch(self.acm.load_accounts(), [], tool="codex")
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                self.acm.launch(self.acm.load_accounts(), ["-a", "cx1"], tool="claude")
-        finally:
-            os.execve = real
+        self.acm.become = become
+        with self.assertRaises(Exec):
+            self.acm.launch(data, ["-a", "cx2", "resume", "abc"])
+        with self.assertRaises(Exec):
+            self.acm.launch(self.acm.load_accounts(), [], tool="codex")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.acm.launch(self.acm.load_accounts(), ["-a", "cx1"], tool="claude")
         path, args, env = calls[0]
         self.assertEqual((path, args[1:]), ("/fake/codex", ["resume", "abc"]))
         self.assertEqual((env["CODEX_HOME"], env["ACM_CODEX_ACCOUNT"]), (os.path.join(self.home, ".codex-cx2"), "cx2"))
-        self.assertTrue(os.path.islink(os.path.join(self.home, ".codex-cx2", "config.toml")))
+        self.assertTrue(self.acm.is_link(os.path.join(self.home, ".codex-cx2", "config.toml")))
         self.assertNotIn("CODEX_HOME", calls[1][2])
         self.assertEqual(calls[1][2]["ACM_CODEX_ACCOUNT"], "cx1")
 
@@ -2309,6 +2314,7 @@ class Codex(AcmCase):
         self.assertIn('acm claude "$@"', self.acm.SHELL_INIT)
 
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed")
+    @posix_only
     def test_statusline_never_maps_to_codex_root(self):
         data = {"mode": "usage", "order": ["cx1", "cl1"], "last": None,
                 "accounts": {"cx1": {"tool": "codex", "dir": None}, "cl1": {"dir": None}}}
@@ -2343,6 +2349,7 @@ else:
 """
 
 
+@posix_only
 class Antigravity(AcmCase):
     """agy usage is only shown. It is read with agy -p /usage and never touches accounts or picks."""
 
@@ -2445,6 +2452,7 @@ class Antigravity(AcmCase):
         self.assertIsNone(self.acm.agy_snapshot(time.time()))
 
 
+@posix_only
 class Linux(AcmCase):
     """Linux keeps editor settings under ~/.config, reads a session's folder from /proc, and uses .bashrc for bash."""
 
@@ -2490,6 +2498,154 @@ class Linux(AcmCase):
             self.assertEqual(self.acm.TMUX_INSTALL, "brew install tmux")
         self.assertEqual((self.acm.APP_SUPPORT, self.acm.VSCODE_APP_SUPPORT), (expected, expected))
         self.assertEqual(self.acm.JETBRAINS_DIR, os.path.join(expected, "JetBrains"))
+
+
+
+class WindowsBranches(AcmCase):
+    """The Windows branches that decide something, run on any system with a fake process table."""
+
+    def fresh_module(self, windows=True):
+        loader = importlib.machinery.SourceFileLoader("acm_windows", ACM)
+        spec = importlib.util.spec_from_loader("acm_windows", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mod.WINDOWS = windows
+        return mod
+
+    def test_sessions_take_their_account_from_the_acm_run_above_them(self):
+        data = self.accounts(["cl1", "cl2"])
+        data["accounts"]["cx1"] = {"tool": "codex", "dir": None}
+        data["order"].append("cx1")
+        mod = self.fresh_module()
+        # 10 is a shell. acm run 20 started claude 21 on cl2, which went through a wrapper 31 to claude 32 below acm run 30 on cl1.
+        # 40 is claude started from the shell. 50 is a background poll acm started from Python. 60 is acm run 61 recorded on the
+        # Claude account cl1 but running codex 62, which cannot be on that account
+        procs = {10: (1, 0, "pwsh"), 20: (10, 0, "python"), 21: (20, 50, "claude"), 22: (21, 0, "node"),
+                 30: (10, 0, "python"), 31: (30, 0, "cmd"), 32: (31, 70, "claude"), 33: (32, 0, "claude"),
+                 40: (10, 90, "claude"), 50: (1, 0, "python3.12"), 51: (50, 5, "claude"),
+                 61: (10, 0, "python"), 62: (61, 30, "codex")}
+        mod.process_table = lambda: procs
+        mod.run_owners = lambda: {20: "cl2", 30: "cl1", 61: "cl1"}
+        got = [(x["pid"], x["account"], x["via"], x["elapsed_s"]) for x in mod.running_sessions(data, with_cwd=False)]
+        self.assertEqual(got, [(62, None, "acm", 30), (21, "cl2", "acm", 50), (32, "cl1", "acm", 70), (40, None, "claude", 90)])
+
+    def test_process_names_lose_exe_only_on_windows(self):
+        self.assertEqual(self.fresh_module(True).exe_name("C:\\x\\Claude.EXE" if WINDOWS else "Claude.EXE"), "claude")
+        self.assertEqual(self.fresh_module(False).exe_name("/opt/bin/claude.exe"), "claude.exe")
+
+    def test_jetbrains_launchers_end_in_64(self):
+        mod = self.fresh_module()
+        mod.process_table = lambda: {1: (0, 0, "idea64"), 2: (0, 0, "explorer")}
+        self.assertTrue(mod.jetbrains_running())
+        mod.process_table = lambda: {2: (0, 0, "explorer")}
+        self.assertFalse(mod.jetbrains_running())
+
+    def test_features_without_windows_support_say_so(self):
+        mod = self.fresh_module()
+        run = mod.SetupRun("yes")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for step in (mod.setup_shell, mod.setup_tmux, mod.setup_ide, mod.setup_publisher, mod.setup_resume_hook):
+                step(run)
+            mod.cmd_install_statusline(None, [])
+        self.assertEqual(run.todo, [])
+        self.assertIn("PowerShell function", out.getvalue())
+        self.assertIn("WSL 2", out.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".claude", "settings.json")))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            mod.cmd_publisher(self.accounts(["cl1", "cl2"]), ["check"])
+
+    def test_file_lock_makes_the_other_run_wait(self):
+        path = os.path.join(self.home, "lock")
+        got = []
+        def other():
+            with self.acm.file_lock(path):
+                got.append(time.time())
+        with self.acm.file_lock(path):
+            t = threading.Thread(target=other)
+            t.start()
+            time.sleep(0.3)
+            released = time.time()
+            self.assertEqual(got, [])
+        t.join(5)
+        self.assertEqual(len(got), 1)
+        self.assertGreaterEqual(got[0], released)
+
+
+@unittest.skipUnless(WINDOWS, "native Windows only")
+class NativeWindows(AcmCase):
+    """Calls into Windows itself: junctions, the kernel32 process snapshot, and running a command in acm's place."""
+
+    def test_folder_links_are_junctions(self):
+        src = os.path.join(self.home, "real")
+        os.makedirs(os.path.join(src, "inside"))
+        dst = os.path.join(self.home, "link")
+        self.acm.make_link(src, dst)
+        self.assertTrue(self.acm.is_link(dst))
+        self.assertTrue(self.acm.same_path(self.acm.read_link(dst), src))
+        self.assertTrue(os.path.isdir(os.path.join(dst, "inside")))
+        os.rmdir(dst)
+        self.assertTrue(os.path.isdir(os.path.join(src, "inside")))
+
+    def test_account_folder_links_folders_and_reports_files_it_cannot_link(self):
+        self.accounts(["cl1", "cl2"])
+        shared = os.path.join(self.home, ".claude")
+        os.makedirs(os.path.join(shared, "commands"))
+        with open(os.path.join(shared, "settings.json"), "w") as f:
+            f.write("{}")
+        cl2 = {"dir": os.path.join(self.home, ".claude-cl2")}
+        problems = self.acm.sync_links("cl2", cl2)
+        self.assertTrue(self.acm.is_link(os.path.join(cl2["dir"], "commands")))
+        # A file link needs Developer Mode or an admin shell. Without it, the problem says so instead of stopping acm
+        settings = os.path.join(cl2["dir"], "settings.json")
+        if os.path.lexists(settings):
+            self.assertTrue(os.path.islink(settings))
+            self.assertEqual(problems, [])
+        else:
+            self.assertTrue(any("Developer Mode" in p for p in problems), problems)
+        self.assertEqual(self.acm.sync_links("cl2", cl2), problems)
+
+    def test_process_snapshot_sees_a_child(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            procs = self.acm.process_table()
+            self.assertEqual(procs[child.pid][0], os.getpid())
+            self.assertTrue(procs[child.pid][2].startswith("python"))
+            self.assertTrue(self.acm.pid_alive(child.pid))
+            started = self.acm.win_process_start(child.pid)
+            self.assertLess(abs(time.time() - started), 60)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertFalse(self.acm.pid_alive(child.pid))
+        self.assertIsNone(self.acm.win_process_start(child.pid))
+
+    def test_become_runs_the_command_and_exits_with_its_code(self):
+        with self.assertRaises(SystemExit) as got:
+            self.acm.become(sys.executable, [sys.executable, "-c", "import sys; sys.exit(3)"])
+        self.assertEqual(got.exception.code, 3)
+        with self.assertRaises(FileNotFoundError):
+            self.acm.become("acm-no-such-command", ["acm-no-such-command"], {"PATH": self.home})
+
+    def test_stop_group_ends_the_whole_tree(self):
+        code = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)"
+        p = subprocess.Popen([sys.executable, "-c", code], **self.acm.BACKGROUND)
+        for _ in range(50):
+            kids = [pid for pid, (ppid, _, _) in self.acm.process_table().items() if ppid == p.pid]
+            if kids:
+                break
+            time.sleep(0.1)
+        self.assertTrue(kids)
+        self.acm.stop_group(p)
+        self.assertIsNotNone(p.returncode)
+        time.sleep(0.5)
+        self.assertFalse(self.acm.pid_alive(kids[0]))
+
+    def test_main_runs_again_in_utf8_mode(self):
+        out = subprocess.run([sys.executable, ACM, "help"], capture_output=True, text=True, encoding="utf-8",
+                             env=dict(os.environ, PYTHONUTF8="0"))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("acm:", out.stdout)
 
 
 if __name__ == "__main__":
