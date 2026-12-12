@@ -38,6 +38,16 @@ What's contributing to your usage?
 Approximate · sessions on this machine only · shares overlap
 """
 
+# 2.1.341 adds the day of the week window to the all-models line
+DAY_TEXT = """You are currently using your subscription to power your Claude Code usage
+
+Current week (all models): 60% used · day 7 of 7 · resets Dec 13 at 8am (Asia/Seoul)
+Current week (Fable): 50% used · resets Dec 13 at 8am (Asia/Seoul)
+
+What's contributing to your usage?
+Approximate · sessions on this machine only · shares overlap
+"""
+
 LIMITED_TEXT = """You are currently using your subscription to power your Claude Code usage
 
 Current session: 42% used · resets Nov 2 at 3:59pm (Asia/Seoul)
@@ -150,6 +160,18 @@ class ParseUsageText(AcmCase):
         self.assertNotIn("five_hour", got)
         self.assertEqual(got["seven_day"], {"used_percentage": 3.0, "resets_at": seoul(2026, 11, 8, 0, 59)})
         self.assertEqual(got["scoped"], [{"used_percentage": 0.0, "resets_at": seoul(2026, 11, 8, 1, 0), "name": "Fable"}])
+
+    def test_parts_between_usage_and_reset(self):
+        now = seoul(2026, 12, 12, 10, 0)
+        got = self.acm.parse_usage_text(DAY_TEXT, now)
+        self.assertEqual(got["seven_day"], {"used_percentage": 60.0, "resets_at": seoul(2026, 12, 13, 8, 0)})
+        self.assertEqual(got["scoped"], [{"used_percentage": 50.0, "resets_at": seoul(2026, 12, 13, 8, 0), "name": "Fable"}])
+        # A part that is not the reset time is skipped wherever it sits, and a line without a reset still gives its usage
+        line = "Current week (all models): 12.5% used · resets Dec 13 at 8am (Asia/Seoul) · day 1 of 7"
+        self.assertEqual(self.acm.parse_usage_text(line, now)["seven_day"],
+                         {"used_percentage": 12.5, "resets_at": seoul(2026, 12, 13, 8, 0)})
+        self.assertEqual(self.acm.parse_usage_text("Current week (all models): 7% used · day 2 of 7", now)["seven_day"],
+                         {"used_percentage": 7.0, "resets_at": None})
 
     def test_limited_account_with_year_and_no_reset(self):
         now = seoul(2026, 11, 2, 12, 0)
@@ -581,6 +603,83 @@ if arg == "/usage":
         state = self.acm.read_json(os.path.join(self.acm.POLL_DIR, "cl1.json"))
         self.assertGreaterEqual(state["next_at"] - time.time(), self.acm.POLL_FAIL_MIN - 5)
         self.assertNotIn("refresh_at", state)
+
+    def test_changed_format_needs_no_token_and_keeps_its_note(self):
+        # Usage lines are there, but none is the all-models line acm reads
+        self.fake_claude(ULTRA_TEXT.replace("(all models)", "(everything)"))
+        data = self.accounts(["cl1"])
+        path = os.path.join(self.acm.POLL_DIR, "cl1.json")
+        # A refresh left by an earlier failure must not turn this failure into a broken login
+        earlier = time.time() - 7200
+        self.acm.save_json(path, {"refresh_at": earlier, "ok_at": int(earlier) + 600})
+        # No sign-in since then either
+        os.utime(os.path.join(self.home, ".claude.json"), (earlier, earlier))
+        self.acm.run_poll(data)
+        state = self.acm.read_json(path)
+        self.assertTrue(self.acm.format_changed(state["note"]))
+        self.assertIn("acm upgrade", state["note"])
+        self.assertIn("Current week (everything): 3% used", state["note"])
+        self.assertEqual(state["refresh_at"], earlier)
+        # A session on that account cannot fix the format, so its statusline record does not clear the note
+        self.acm.save_json(os.path.join(self.acm.USAGE_DIR, "cl1.json"),
+                           {"account": "cl1", "updated_at": state["fail_at"] + 60, "seven_day": {"used_percentage": 5}})
+        self.assertEqual(self.acm.poll_note("cl1"), state["note"])
+        self.assertFalse(self.acm.login_broken(data, "cl1"))
+        time.sleep(0.5)
+        self.assertFalse(any("token-refresh" in line for line in self.call_lines()))
+
+    def test_statusline_still_clears_other_failures(self):
+        self.fake_claude("Failed to load usage data: Request failed with status code 401")
+        data = self.accounts(["cl1"])
+        self.acm.run_poll(data)
+        state = self.acm.read_json(os.path.join(self.acm.POLL_DIR, "cl1.json"))
+        self.assertFalse(self.acm.format_changed(state["note"]))
+        self.assertEqual(self.acm.poll_note("cl1"), state["note"])
+        self.acm.save_json(os.path.join(self.acm.USAGE_DIR, "cl1.json"),
+                           {"account": "cl1", "updated_at": state["fail_at"] + 60, "seven_day": {"used_percentage": 5}})
+        self.assertIsNone(self.acm.poll_note("cl1"))
+
+    def usage_calls(self):
+        return sum(1 for line in self.call_lines() if line.endswith("poll /usage"))
+
+    def test_forced_poll_skips_accounts_read_just_now(self):
+        self.fake_claude(ULTRA_TEXT)
+        data = self.accounts(["cl1", "cl2"])
+        self.assertEqual(sorted(self.acm.run_poll(data, force=True, fresh=60)), ["cl1", "cl2"])
+        self.assertEqual(self.acm.run_poll(data, force=True, fresh=60), [])
+        path = os.path.join(self.acm.POLL_DIR, "cl2.json")
+        state = self.acm.read_json(path)
+        state["ok_at"] -= 120
+        self.acm.save_json(path, state)
+        self.assertEqual(self.acm.run_poll(data, force=True, fresh=60), ["cl2"])
+        # acm poll --force gives no such time, so it reads every account
+        self.assertEqual(sorted(self.acm.run_poll(data, force=True)), ["cl1", "cl2"])
+        self.assertEqual(self.usage_calls(), 5)
+
+    def test_forced_poll_does_not_repeat_a_failure_just_seen(self):
+        self.fake_claude("Failed to load usage data: Request failed with status code 429")
+        data = self.accounts(["cl1"])
+        self.assertEqual(self.acm.run_poll(data, force=True, fresh=60), ["cl1"])
+        self.assertEqual(self.acm.run_poll(data, force=True, fresh=60), [])
+        self.assertEqual(self.usage_calls(), 1)
+
+    def test_status_poll_reads_before_it_answers(self):
+        self.fake_claude(ULTRA_TEXT)
+        data = self.accounts(["cl1"])
+
+        def status():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.acm.cmd_status(data, ["--json", "--poll"])
+            return json.loads(out.getvalue())["accounts"][0]
+        acc = status()
+        self.assertEqual(acc["source"], "/usage")
+        self.assertEqual([s["short"] for s in acc["scoped"]], ["Fable"])
+        self.assertIsNone(acc["poll_note"])
+        self.assertEqual(self.usage_calls(), 1)
+        # Asked again within POLL_FRESH, it answers with the values it has
+        self.assertEqual(status()["source"], "/usage")
+        self.assertEqual(self.usage_calls(), 1)
 
 
 class SharedFolders(AcmCase):

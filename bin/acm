@@ -639,6 +639,9 @@ POLL_FAIL_MAX = 1800.0
 POLL_TIMEOUT = 60
 # If the acm that claimed a poll does not finish within this time, another acm claims it again
 POLL_CLAIM = POLL_TIMEOUT + 30
+# A read that a person asks for, with acm status --poll or the app's refresh button, skips an account read within this time.
+# The usage API has a request limit that other usage tools share, so repeated clicks must not turn into repeated requests
+POLL_FRESH = 60.0
 USAGE_ARGS = ["-p", "/usage", "--output-format", "json", "--no-session-persistence", "--safe-mode",
               "--model", "haiku", "--max-turns", "1", "--tools", ""]
 
@@ -697,9 +700,15 @@ def account_env(acc, role):
 
 MONTHS = {m: i for i, m in enumerate(("Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), 1)}
-# Lines like `Current week (Fable): 0% used · resets Nov 8 at 8am (Asia/Seoul)`. This is the 2.1.316 format
+# Lines like `Current week (Fable): 0% used · resets Nov 8 at 8am (Asia/Seoul)`. This is the 2.1.316 format.
+# 2.1.341 puts `day 7 of 7` between the two parts of the all-models line, so any parts may follow `% used`, joined by ` · `.
+# The reset time is the part that starts with `resets`
 USAGE_LINE = re.compile(r"^Current (?:session|week \((?P<scope>[^)]+)\)): (?P<pct>\d+(?:\.\d+)?)% used"
-                        r"(?: · resets (?P<reset>.+))?$")
+                        r"(?P<rest>(?: · .+)?)$")
+USAGE_RESET = "resets "
+# How a usage line starts. Output that has such lines but no readable all-models line is a changed format, not a failed request
+USAGE_START = re.compile(r"^Current (?:session|week)\b")
+FORMAT_CHANGED = "the /usage format changed"
 RESET_DATE = re.compile(r"^(?P<mon>[A-Z][a-z]{2}) (?P<day>\d{1,2})(?:, (?P<year>\d{4}))?(?:,| at) "
                         r"(?P<hour>\d{1,2})(?::(?P<min>\d{2}))? ?(?P<ampm>am|pm)(?: \((?P<tz>[^)]+)\))?$", re.I)
 RESET_TIME = re.compile(r"^(?P<hour>\d{1,2})(?::(?P<min>\d{2}))? ?(?P<ampm>am|pm)(?: \((?P<tz>[^)]+)\))?$", re.I)
@@ -742,8 +751,8 @@ def parse_usage_text(text, now):
         m = USAGE_LINE.match(line.strip())
         if not m:
             continue
-        w = {"used_percentage": float(m.group("pct")),
-             "resets_at": parse_reset(m.group("reset"), now) if m.group("reset") else None}
+        reset = next((part[len(USAGE_RESET):] for part in m.group("rest").split(" · ") if part.startswith(USAGE_RESET)), None)
+        w = {"used_percentage": float(m.group("pct")), "resets_at": parse_reset(reset, now) if reset else None}
         scope = m.group("scope")
         if scope is None:
             out["five_hour"] = w
@@ -769,9 +778,17 @@ def read_usage(acc):
         text = r.stdout or r.stderr or ""
     parsed = parse_usage_text(text, time.time())
     if parsed is None:
-        first = next((line.strip() for line in text.splitlines() if line.strip()), "") or f"exit code {r.returncode}"
-        return None, f"could not read /usage: {first[:120]}"
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        unread = next((line for line in lines if USAGE_START.match(line)), None)
+        if unread:
+            return None, f"{FORMAT_CHANGED}, so update acm (acm upgrade). acm could not read: {unread[:120]}"
+        return None, f"could not read /usage: {(lines[0] if lines else f'exit code {r.returncode}')[:120]}"
     return parsed, None
+
+
+def format_changed(note):
+    """Whether a poll failed because acm could not read the /usage format. Only a newer acm fixes that, not a token or a wait."""
+    return str(note or "").startswith(FORMAT_CHANGED)
 
 
 def start_token_refresh(acc):
@@ -796,11 +813,13 @@ def poll_account(name, acc):
     if parsed is None:
         backoff = min(POLL_FAIL_MAX, max(POLL_FAIL_MIN, (state.get("backoff") or POLL_INTERVAL) * 1.5))
         wait, note = backoff, why
-        # 429 clears with time. Other failures may mean an expired token, so start a refresh once every 30 minutes
-        if "429" not in why and now - (state.get("refresh_at") or 0) >= TOKEN_REFRESH_RETRY and start_token_refresh(acc):
+        # 429 clears with time, and a changed format needs a newer acm. Other failures may mean an expired token,
+        # so start a refresh once every 30 minutes
+        token = "429" not in why and not format_changed(why)
+        if token and now - (state.get("refresh_at") or 0) >= TOKEN_REFRESH_RETRY and start_token_refresh(acc):
             state["refresh_at"] = now
             wait, note = TOKEN_REFRESH_RECHECK, f"{why} · started a token refresh"
-        elif "429" not in why and state.get("refresh_at"):
+        elif token and state.get("refresh_at"):
             retry = time.strftime("%H:%M", time.localtime(state["refresh_at"] + TOKEN_REFRESH_RETRY))
             note = f"{why} · if refreshing does not help, run acm -a {name} auth login (next refresh {retry})"
         state.update(next_at=now + wait, backoff=backoff, note=note, fail_at=int(now))
@@ -815,8 +834,18 @@ def poll_account(name, acc):
     save_json(state_path, state)
 
 
-def due_accounts(data, now, names=None, force=False):
-    """Signed-in accounts due for a poll."""
+def last_read(state):
+    """When the last poll in that state finished, whether it worked or failed. 0 if there was none."""
+    return max(number(state.get("ok_at")) or 0, number(state.get("fail_at")) or 0)
+
+
+def recently_read(state, now, fresh):
+    """Whether that poll state was read within fresh seconds. Never with fresh 0."""
+    return bool(fresh) and now - last_read(state) < fresh
+
+
+def due_accounts(data, now, names=None, force=False, fresh=0):
+    """Signed-in accounts due for a poll. force takes them whatever their timing, except those read within fresh seconds."""
     due = []
     for name in data["order"]:
         if names is not None and name not in names:
@@ -826,21 +855,22 @@ def due_accounts(data, now, names=None, force=False):
         if not (logged_in(acc) if tool_of(acc) == "codex" else acc.get("email")):
             continue
         state = read_json(os.path.join(POLL_DIR, f"{name}.json")) or {}
-        if force or now >= (state.get("next_at") or 0):
-            due.append(name)
+        if recently_read(state, now, fresh) if force else now < (state.get("next_at") or 0):
+            continue
+        due.append(name)
     return due
 
 
-def run_poll(data, names=None, force=False):
+def run_poll(data, names=None, force=False, fresh=0):
     """Claim the accounts due for a poll and read them with /usage. Waits until done and returns the claimed accounts.
     Without names, Antigravity usage is read too when it is due."""
     os.makedirs(POLL_DIR, exist_ok=True)
     now = time.time()
     with file_lock(LOCK_FILE):
         # Claim the share first so concurrent acm runs do not poll the same account twice
-        due = due_accounts(data, now, names, force)
+        due = due_accounts(data, now, names, force, fresh)
         paths = [os.path.join(POLL_DIR, f"{name}.json") for name in due]
-        agy = names is None and agy_due(now, force)
+        agy = names is None and agy_due(now, force, fresh)
         for path in paths + ([AGY_POLL] if agy else []):
             state = read_json(path) or {}
             state["next_at"] = now + POLL_CLAIM
@@ -870,10 +900,11 @@ def refresh_usage(data, wait=False, names=None):
 
 
 def poll_note(name):
-    """Poll failure reason. Cleared if the statusline wrote a newer record since then, since that account's session also refreshed the token."""
+    """Poll failure reason. Cleared if the statusline wrote a newer record since then, since that account's session also refreshed the token.
+    A changed /usage format stays. No session fixes it, and per-model limits, which come only from /usage, stop moving until acm is updated."""
     state = read_json(os.path.join(POLL_DIR, f"{name}.json")) or {}
     note = state.get("note")
-    if note and state.get("fail_at"):
+    if note and state.get("fail_at") and not format_changed(note):
         sl = read_json(os.path.join(USAGE_DIR, f"{name}.json")) or {}
         if (sl.get("updated_at") or 0) > state["fail_at"]:
             return None
@@ -1259,11 +1290,12 @@ def run_agy():
     return out, why
 
 
-def agy_due(now, force=False):
-    """Whether agy is installed and due for a poll."""
+def agy_due(now, force=False, fresh=0):
+    """Whether agy is installed and due for a poll. force and fresh work as in due_accounts."""
     if agy_bin() is None:
         return False
-    return force or now >= ((read_json(AGY_POLL) or {}).get("next_at") or 0)
+    state = read_json(AGY_POLL) or {}
+    return not recently_read(state, now, fresh) if force else now >= (state.get("next_at") or 0)
 
 
 def poll_agy():
@@ -1711,7 +1743,7 @@ def session_model(argv, cwd=None):
 
 def login_broken(data, name):
     """Whether the account's login has broken. Login data remains in .claude.json, but the token is dead.
-    That is when the usage poll failed for a reason other than the limit, did not succeed even after a token refresh was started,
+    That is when the usage poll failed for a reason other than the limit or a changed /usage format, did not succeed even after a token refresh was started,
     and since then no session of that account has written usage and the user has not signed in again."""
     if tool_of(data["accounts"][name]) != "claude":
         return False
@@ -1719,7 +1751,7 @@ def login_broken(data, name):
     if not isinstance(st, dict) or not poll_note(name):
         return False
     fail, ok, refresh = (number(st.get(k)) or 0 for k in ("fail_at", "ok_at", "refresh_at"))
-    if not refresh or fail <= max(ok, refresh) or "429" in str(st.get("note") or ""):
+    if not refresh or fail <= max(ok, refresh) or "429" in str(st.get("note") or "") or format_changed(st.get("note")):
         return False
     try:
         # Signing in again changes .claude.json. Until the next poll finishes, do not treat the login as broken
@@ -2284,6 +2316,11 @@ def fmt_reset(ts):
 
 
 def cmd_status(data, args):
+    if "--poll" in args:
+        # A person asked, as with the app's refresh button. Read every account now and wait, so the values shown are current
+        remember_emails(data)
+        run_poll(data, force=True, fresh=POLL_FRESH)
+        data = load_accounts()
     snap = status_snapshot(data)
     if "--json" in args:
         print(json.dumps(snap, ensure_ascii=False))
@@ -5217,8 +5254,9 @@ Starting sessions
   <account> can be the id (cl2), display name, email, or email local part.
 
 Status
-  acm status [--json]              Plan, 5h, Week, and per-model weekly usage and resets per account, and running session count.
-                                   Also Antigravity weekly usage per model group when agy is installed
+  acm status [--json] [--poll]     Plan, 5h, Week, and per-model weekly usage and resets per account, and running session count.
+                                   Also Antigravity weekly usage per model group when agy is installed.
+                                   --poll reads usage first and waits for it, skipping accounts read within the last minute
   acm pick [codex] [--model <model>]  Only show which account a launch would pick now
   acm poll [--force]               Read usage now. Claude uses claude -p /usage, Codex uses codex app-server, Antigravity uses agy -p /usage
                                    (normally every 5 minutes in the background)

@@ -200,13 +200,27 @@ final class Store: ObservableObject {
         }
     }
 
-    func refresh() {
-        guard !loading else { return }
+    // A refresh a person asked for while another call was running. It runs as soon as that call ends
+    private var pollWaiting = false
+
+    // poll is for a refresh a person asked for. acm then reads usage for every account before it answers, which takes
+    // a few seconds, and up to its own poll timeout if a tool hangs. The timer leaves polling to acm's background schedule
+    func refresh(poll: Bool = false) {
+        guard !loading else {
+            if poll { pollWaiting = true }
+            return
+        }
         loading = true
         Task.detached {
-            let result = Store.run(["status", "--json"])
+            let result = poll ? Store.run(["status", "--json", "--poll"], timeout: 120) : Store.run(["status", "--json"])
             await MainActor.run {
                 self.loading = false
+                defer {
+                    if self.pollWaiting {
+                        self.pollWaiting = false
+                        self.refresh(poll: true)
+                    }
+                }
                 switch result {
                 case .success(let data):
                     let decoder = JSONDecoder()

@@ -173,7 +173,7 @@ struct WidgetView: View {
         // Inner window margin so the shadow is not clipped
         .padding(14)
         .contextMenu {
-            Button("Refresh") { store.refresh() }
+            Button("Refresh") { store.refresh(poll: true) }
             if let snap = store.snapshot, snap.toolList.count > 1 {
                 let shown = snap.widgetList(store.widgetTools)
                 Divider()

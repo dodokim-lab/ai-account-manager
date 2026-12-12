@@ -47,7 +47,7 @@ struct PanelView: View {
             Text("AI Account Manager").font(.headline)
             Spacer()
             Button {
-                store.refresh()
+                store.refresh(poll: true)
             } label: {
                 Image(systemName: store.loading ? "hourglass" : "arrow.clockwise")
             }
