@@ -96,7 +96,10 @@ class AcmCase(unittest.TestCase):
         # Python on Windows takes the home folder from USERPROFILE
         os.environ["USERPROFILE"] = self.home
         os.environ["ACM_HOME"] = os.path.join(self.home, ".acm")
-        for key in ("ANTHROPIC_MODEL", "ACM_POLL_INTERVAL", "ACM_USAGE_BAND"):
+        # Editor settings live under APPDATA on Windows and under XDG_CONFIG_HOME on Linux when it is set. Left as they are,
+        # the setup tests would write into the real settings of VS Code and Cursor
+        os.environ["APPDATA"] = os.path.join(self.home, "AppData", "Roaming")
+        for key in ("ANTHROPIC_MODEL", "ACM_POLL_INTERVAL", "ACM_USAGE_BAND", "XDG_CONFIG_HOME"):
             os.environ.pop(key, None)
         loader = importlib.machinery.SourceFileLoader("acm_under_test", ACM)
         spec = importlib.util.spec_from_loader("acm_under_test", loader)
@@ -110,6 +113,9 @@ class AcmCase(unittest.TestCase):
         self.acm.claude_pids = lambda: []
         # The real agy may be installed on this machine. Tests that need it put a fake one in place
         self.acm.agy_bin = lambda: None
+        # PowerShell may name the real Documents folder whatever USERPROFILE says, and setup and its undo would then change
+        # the real profile. Tests of the profile lines put their own list here
+        self.acm.ps_profiles = lambda: []
         self.cwd = os.getcwd()
         os.chdir(self.home)
 
@@ -2641,7 +2647,7 @@ class Linux(AcmCase):
 
     def test_settings_folder_follows_the_system(self):
         if sys.platform.startswith("linux"):
-            expected = os.environ.get("XDG_CONFIG_HOME") or os.path.join(self.home, ".config")
+            expected = os.path.join(self.home, ".config")
             self.assertIn("apt install tmux", self.acm.TMUX_INSTALL)
         else:
             expected = os.path.join(self.home, "Library", "Application Support")
