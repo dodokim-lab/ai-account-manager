@@ -96,8 +96,8 @@ The parts that connect acm to PowerShell and Claude Code:
 | Part | macOS and Linux | Native Windows now |
 |---|---|---|
 | Install | `install.sh` copies `bin/acm` to `~/.local/bin` | `install.ps1` copies it there with an `acm.cmd` that runs it with `python -X utf8`. It finds Python through the py launcher first, since a bare `python` may be the Microsoft Store stub. `acm upgrade` runs `install.ps1` again |
-| Shell function | `acm shell-init` in `.zshrc` or the bash rc file | `acm shell-init --powershell` in each PowerShell profile. The functions call Python and acm directly, because going through `acm.cmd` would let cmd.exe read `&` and `%` in the arguments. Windows PowerShell runs no profile under its default Restricted policy, so setup offers to set RemoteSigned for the user |
-| Statusline wrapper | `bin/acm-statusline`, a shell script that needs `jq` | `acm statusline`, the same wrapper in Python. Claude Code runs the statusLine with Git Bash, or with PowerShell when Git Bash is missing, so the command is written in the form that shell takes, and acm runs the original statusline with the same shell.[4] The tests of the shell wrapper run against it too |
+| Shell function | `acm shell-init` in `.zshrc` or the bash rc file | `acm shell-init --powershell` in each PowerShell profile. The functions call Python and acm directly, because going through `acm.cmd` would let cmd.exe read `&` and `%` in the arguments. Windows PowerShell runs no profile under its default Restricted policy, so setup offers to set RemoteSigned for the user. Setup asks for the policy without the Bypass that `powershell -ExecutionPolicy Bypass -File install.ps1` hands down to every PowerShell it starts, so it sees the policy a new window gets[6] |
+| Statusline wrapper | `bin/acm-statusline`, a shell script that needs `jq` | `acm statusline`, the same wrapper in Python. Claude Code runs the statusLine with Git Bash, or with PowerShell when Git Bash is missing, so the command is written in the form that shell takes, and acm runs the original statusline with the same shell.[4] Git Bash is found from the `git` on PATH. A command Git Bash runs finds Git's own `ucrt64\bin\git.exe` or `mingw64\bin\git.exe` there, one folder deeper than the `cmd\git.exe` a Windows shell finds.[6] The tests of the shell wrapper run against it too |
 
 These features are off on native Windows. `acm setup` says so for each one instead of listing it as a step left:
 
@@ -108,7 +108,7 @@ These features are off on native Windows. `acm setup` says so for each one inste
 
 ### What is left for native Windows
 
-1. The end-to-end test with real signed-in accounts on a Windows machine, the Linux one without the publisher session.
+1. The end-to-end test with real signed-in accounts on a Windows machine, the Linux one without the publisher session. A first install on a real machine, with one signed-in Claude account, got as far as setup, `acm status`, and `acm doctor`.[6] A second account, a signed-in Codex account, and sessions started through the functions are still to check.
 2. Whether sessions are found when claude or codex is installed through npm. The snapshot looks for `claude.exe` and `codex.exe`, and an npm install may run as `node.exe` behind a `.cmd` file.
 3. Arguments passed to a `.cmd` file such as npm's `codex.cmd` go through cmd.exe, which reads characters like `&` and `%` itself. Check whether a prompt with them reaches codex unchanged.
 4. File links without Developer Mode. Either ask for Developer Mode in setup, or change the layout so only folders are linked.
@@ -119,7 +119,7 @@ These features are off on native Windows. `acm setup` says so for each one inste
 
 ### How it is tested
 
-The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time. The first full run passed with 85 of 179 tests skipped.[3]
+The CI `windows` job on `windows-latest` runs the unit tests. Tests that need a POSIX shell, tmux, `ps`, or signals are skipped there. `WindowsBranches` checks the Windows decisions with a fake process table and runs on every system. `NativeWindows` runs only on Windows and calls the real junctions, process snapshot, and child runs. The time zone package `tzdata` is installed only for the tests, since Windows has no time zone database. Without it, acm reads `/usage` reset times in local time. The tests point `APPDATA` into the fake home and never ask PowerShell where its profile is, because PowerShell may name the real Documents folder whatever `USERPROFILE` says.[6] The first full run passed with 85 of 179 tests skipped.[3]
 
 The same job runs `install.ps1` in a fake home with a `claude` that only answers `--version`. It checks that setup wrote both PowerShell profiles, adds an account, loads the functions, runs the statusLine command through Git Bash, and runs `acm upgrade --no-pull`. A last step opens Windows PowerShell, loads the profile setup wrote, and finds the `claude` and `codex` functions and `acm` on PATH.[5]
 
@@ -139,3 +139,5 @@ The same job runs `install.ps1` in a fake home with a `claude` that only answers
 [4] Claude Code docs, read on 2026-12-07: the Windows configuration section of https://code.claude.com/docs/en/statusline and the credential management section of https://code.claude.com/docs/en/authentication
 
 [5] 2026-12-07, GitHub Actions `windows-latest`, commit bef6038. Earlier runs found two problems, both fixed: Windows PowerShell started from PowerShell 7 could not load its own modules, and it reported an empty `$PROFILE` when started under `install.ps1`.
+
+[6] 2026-12-15, Windows 10 with Windows PowerShell 5.1, Python 3.13 from the Microsoft Store, Git for Windows 2.56.1 installed outside Program Files, Claude Code 2.1.345, and one signed-in Claude account. The install found three problems, all fixed. Setup read Bypass from the install command and left the Restricted policy, so new windows did not load the profile. `acm` run from Git Bash did not find Git Bash, so `acm doctor` there reported the statusLine command as not matching. The unit tests, run on that machine, took acm's lines out of the real PowerShell profile.
