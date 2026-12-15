@@ -2813,6 +2813,23 @@ class WindowsBranches(AcmCase):
         for env in envs:
             self.assertFalse({"PSEXECUTIONPOLICYPREFERENCE", "PSMODULEPATH"} & upper(env))
 
+    def test_git_bash_is_found_from_the_git_that_git_bash_runs(self):
+        mod = self.fresh_module()
+        root = os.path.join(self.home, "tools", "Git")
+        bash = os.path.join(root, "bin", "bash.exe")
+        os.makedirs(os.path.dirname(bash))
+        with open(bash, "w"):
+            pass
+        for key in ("CLAUDE_CODE_GIT_BASH_PATH", "ProgramFiles", "ProgramFiles(x86)"):
+            os.environ.pop(key, None)
+        # A Windows shell finds cmd\git.exe. A command Git Bash runs finds the copy in ucrt64\bin or mingw64\bin first
+        for sub in (("cmd",), ("ucrt64", "bin"), ("mingw64", "bin")):
+            git = os.path.join(root, *sub, "git.exe")
+            mod.shutil = type("W", (), {"which": staticmethod(lambda name, git=git: git)})
+            self.assertEqual(mod.git_bash(), bash, git)
+        mod.shutil = type("W", (), {"which": staticmethod(lambda name: None)})
+        self.assertIsNone(mod.git_bash())
+
     def test_file_lock_makes_the_other_run_wait(self):
         path = os.path.join(self.home, "lock")
         got = []
