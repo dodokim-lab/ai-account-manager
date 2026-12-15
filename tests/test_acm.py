@@ -2784,6 +2784,35 @@ class WindowsBranches(AcmCase):
         with open(profile) as f:
             self.assertEqual(f.read(), "Set-Alias ll ls\n")
 
+    def test_setup_goes_by_the_saved_policy_when_install_ran_under_bypass(self):
+        mod = self.fresh_module()
+        # powershell -ExecutionPolicy Bypass -File install.ps1 hands this down to acm setup and to the PowerShell it starts
+        os.environ["PSExecutionPolicyPreference"] = "Bypass"
+        os.environ["PSModulePath"] = "C:\\pwsh\\Modules"
+        upper = lambda env: {k.upper() for k in env}
+        self.assertIn("PSEXECUTIONPOLICYPREFERENCE", upper(mod.ps_env()))
+        self.assertNotIn("PSMODULEPATH", upper(mod.ps_env()))
+        docs = os.path.join(self.home, "Documents")
+        envs = []
+        def answer(cmd, **kw):
+            envs.append(kw["env"])
+            return subprocess.CompletedProcess(cmd, 0, f"docs={docs}\npolicy=Restricted\n", "")
+        mod.subprocess = type("P", (), {"run": staticmethod(answer), "TimeoutExpired": subprocess.TimeoutExpired})
+        mod.shutil = type("W", (), {"which": staticmethod(lambda name: "C:\\ps\\powershell.exe" if name == "powershell" else None)})
+        mod.run_attached = lambda cmd, **kw: envs.append(kw["env"]) or subprocess.CompletedProcess(cmd, 0)
+        os.environ["PATH"] = os.pathsep.join(["/usr/bin", "/bin"])
+        run = mod.SetupRun("yes")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mod.setup_shell(run)
+        self.assertEqual(run.todo, [])
+        self.assertIn("execution policy to RemoteSigned", out.getvalue())
+        self.assertTrue(os.path.exists(os.path.join(docs, "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1")))
+        # One PowerShell told the policy and one changed it, both without the Bypass
+        self.assertEqual(len(envs), 2)
+        for env in envs:
+            self.assertFalse({"PSEXECUTIONPOLICYPREFERENCE", "PSMODULEPATH"} & upper(env))
+
     def test_file_lock_makes_the_other_run_wait(self):
         path = os.path.join(self.home, "lock")
         got = []

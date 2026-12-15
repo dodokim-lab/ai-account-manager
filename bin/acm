@@ -2667,10 +2667,14 @@ def powershell():
     return shutil.which("pwsh") or shutil.which("powershell") or "powershell"
 
 
-def ps_env():
+def ps_env(saved_policy=False):
     """Environment for a PowerShell child. PSModulePath goes, since PowerShell 7 sets it to its own modules, and Windows PowerShell
-    started with that value cannot load its own Get-ExecutionPolicy. Each version builds its default when it is missing."""
-    return {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    started with that value cannot load its own Get-ExecutionPolicy. Each version builds its default when it is missing.
+    With saved_policy, PSExecutionPolicyPreference goes too. `powershell -ExecutionPolicy Bypass -File install.ps1` hands it down
+    to every child, where Get-ExecutionPolicy answers Bypass instead of the policy a new window gets, and Set-ExecutionPolicy
+    saves the new policy but fails because Bypass still overrides it."""
+    drop = ("PSMODULEPATH", "PSEXECUTIONPOLICYPREFERENCE") if saved_policy else ("PSMODULEPATH",)
+    return {k: v for k, v in os.environ.items() if k.upper() not in drop}
 
 
 def statusline_shell():
@@ -4439,7 +4443,7 @@ def ps_profiles():
             r = subprocess.run([found, "-NoProfile", "-NonInteractive", "-Command",
                                 "[Console]::OutputEncoding = [Text.Encoding]::UTF8; "
                                 "'docs=' + [Environment]::GetFolderPath('MyDocuments'); 'policy=' + (Get-ExecutionPolicy)"],
-                               capture_output=True, text=True, timeout=120, env=ps_env())
+                               capture_output=True, text=True, timeout=120, env=ps_env(saved_policy=True))
         except (OSError, subprocess.TimeoutExpired) as e:
             out.append((exe, None, f"{type(e).__name__}: {e}"))
             continue
@@ -4484,7 +4488,8 @@ def setup_powershell(run):
         if policy in ("Restricted", "AllSigned"):
             ask = f"{name} runs no profile script under the {policy} policy. Set RemoteSigned for your user so it runs the profile?"
             if run.ask(ask) and run_attached([shutil.which(exe), "-NoProfile", "-NonInteractive", "-Command",
-                                              "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"], env=ps_env()).returncode == 0:
+                                              "Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force"],
+                                             env=ps_env(saved_policy=True)).returncode == 0:
                 run.done(f"Set the {name} execution policy to RemoteSigned for your user")
             else:
                 run.left(f"in {name}, run Set-ExecutionPolicy -Scope CurrentUser RemoteSigned so the profile runs")
