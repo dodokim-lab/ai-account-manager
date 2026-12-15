@@ -5226,7 +5226,7 @@ def cmd_version(data, args):
 
 
 def cmd_upgrade(data, args):
-    """Pull the installed repository with git pull and run install.sh again."""
+    """Pull the installed repository with git pull and run the installer again, with or without the app as it was installed."""
     inst = read_json(INSTALL_FILE) or {}
     src = inst.get("source")
     installer = "install.ps1" if WINDOWS else "install.sh"
@@ -5239,8 +5239,11 @@ def cmd_upgrade(data, args):
         if run_attached(["git", "-C", src, "pull", "--ff-only"]).returncode != 0:
             die("git pull --ff-only failed. Fix the repository yourself and run again")
     if WINDOWS:
-        # install.ps1 replaces the acm this runs from. Windows allows that for a script Python has already read
+        # install.ps1 replaces the acm this runs from. Windows allows that for a script Python has already read.
+        # Installs from before the tray app existed all recorded no_app, so only an install that wrote "app": false
+        # asked to go without it
         cmd = [powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(src, installer)]
+        cmd += ["-NoApp"] if inst.get("app") is False else []
     else:
         cmd = ["sh", os.path.join(src, "install.sh")] + (["--no-app"] if inst.get("no_app") else [])
     sys.exit(run_attached(cmd, cwd=src).returncode)
@@ -5303,7 +5306,8 @@ Setup
 Checks and updates
   acm doctor                       Run real checks that the Claude Code internals acm relies on are unchanged (after updating Claude Code)
   acm version | --version          acm and claude versions, and the installed commit
-  acm upgrade [--no-pull]          git pull the installed repository and run install.sh again
+  acm upgrade [--no-pull]          git pull the installed repository and run install.sh again (install.ps1 on Windows),
+                                   with or without the menu bar or tray app as it was installed
 
   acm help | -h | --help           This help. For claude help, run claude --help
 

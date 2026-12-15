@@ -60,8 +60,28 @@ jobs:
         run: python -m pip install --disable-pip-version-check tzdata
       - name: Unit tests
         run: python -m unittest discover -s tests
+      # The tray app is built with the C# compiler that comes with Windows. Drawing the sample status into pictures lays out
+      # the window and the widget once, without running acm
+      - name: Build the tray app and draw the sample
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $env:RUNNER_TEMP "trayapp"
+          powershell -NoProfile -ExecutionPolicy Bypass -File app\windows\build.ps1 -OutDir $out
+          if ($LASTEXITCODE) { throw "build.ps1 failed" }
+          $sample = (Resolve-Path app\windows\sample-status.json).Path
+          foreach ($look in "light", "dark") {
+            $to = Join-Path $out $look
+            $more = @("--render", "`"$sample`"", "`"$to`"")
+            if ($look -eq "dark") { $more += "--dark" }
+            $draw = Start-Process (Join-Path $out "ACM.exe") -ArgumentList $more -Wait -PassThru
+            if ($draw.ExitCode) { throw "ACM.exe --render failed for $look" }
+            foreach ($f in "panel.png", "widget.png") {
+              if ((Get-Item (Join-Path $to $f)).Length -lt 2000) { throw "$look\$f is empty" }
+            }
+          }
       # install.ps1 in a fake home, with a claude that only answers --version. Setup may change this runner's PowerShell profiles,
-      # which go away with the runner
+      # which go away with the runner. The install builds and starts the tray app too
       - name: Install in a fake home
         shell: pwsh
         run: |
@@ -79,6 +99,8 @@ jobs:
             $f = Join-Path $fake "$p\Microsoft.PowerShell_profile.ps1"
             if (-not ((Test-Path $f) -and (Select-String -Path $f -SimpleMatch "acm shell-init" -Quiet))) { throw "install did not set up $f" }
           }
+          if (-not (Test-Path (Join-Path $fake ".local\share\acm\ACM.exe"))) { throw "install did not build the tray app" }
+          if (-not (Test-Path (Join-Path $fake "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\ACM.lnk"))) { throw "no Start Menu entry" }
           $acm = Join-Path $fake ".local\bin\acm.cmd"
           & $acm add cl2
           if ($LASTEXITCODE) { throw "acm add failed" }
@@ -109,3 +131,17 @@ jobs:
           if ((Get-Command claude).CommandType -ne "Function") { throw "the profile did not make the claude function" }
           if ((Get-Command codex).CommandType -ne "Function") { throw "the profile did not make the codex function" }
           acm version
+      # The uninstall has to stop the tray app the install started, or Windows keeps ACM.exe locked and it stays behind
+      - name: Uninstall from the fake home
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fake = Join-Path $env:RUNNER_TEMP "home"
+          $env:USERPROFILE = $fake
+          powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -Uninstall
+          if ($LASTEXITCODE) { throw "install.ps1 -Uninstall failed" }
+          foreach ($left in ".local\bin\acm", ".local\bin\acm.cmd", ".local\share\acm",
+                            "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\ACM.lnk") {
+            if (Test-Path (Join-Path $fake $left)) { throw "uninstall left $left" }
+          }
+          if (-not (Test-Path (Join-Path $fake ".acm"))) { throw "uninstall removed the state folder" }

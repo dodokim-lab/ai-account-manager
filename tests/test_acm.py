@@ -2685,6 +2685,22 @@ class WindowsBranches(AcmCase):
         got = [(x["pid"], x["account"], x["via"], x["elapsed_s"]) for x in mod.running_sessions(data, with_cwd=False)]
         self.assertEqual(got, [(62, None, "acm", 30), (21, "cl2", "acm", 50), (32, "cl1", "acm", 70), (40, None, "claude", 90)])
 
+    def test_upgrade_goes_without_the_tray_app_only_when_the_install_chose_that(self):
+        src = os.path.join(self.tmp, "src")
+        os.makedirs(src)
+        open(os.path.join(src, "install.ps1"), "w").close()
+        mod = self.fresh_module()
+        runs = []
+        mod.run_attached = lambda cmd, **kw: runs.append(cmd) or subprocess.CompletedProcess(cmd, 0)
+        # Installs from before the tray app existed all recorded no_app, and they get the app with the upgrade
+        for inst, flags in (({"no_app": True}, []), ({"no_app": True, "app": False}, ["-NoApp"]),
+                            ({"no_app": False, "app": True}, [])):
+            mod.save_json(mod.INSTALL_FILE, dict(inst, source=src))
+            with self.assertRaises(SystemExit) as got:
+                mod.cmd_upgrade({}, ["--no-pull"])
+            self.assertEqual(got.exception.code, 0)
+            self.assertEqual(runs[-1][-1:], ["-NoApp"] if flags else [os.path.join(src, "install.ps1")], inst)
+
     def test_process_names_lose_exe_only_on_windows(self):
         self.assertEqual(self.fresh_module(True).exe_name("C:\\x\\Claude.EXE" if WINDOWS else "Claude.EXE"), "claude")
         self.assertEqual(self.fresh_module(False).exe_name("/opt/bin/claude.exe"), "claude.exe")
