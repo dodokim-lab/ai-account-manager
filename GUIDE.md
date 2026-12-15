@@ -38,7 +38,9 @@ cd ai-account-manager
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`install.ps1` copies acm to `~\.local\bin` with an `acm.cmd` beside it, wraps the statusline, and runs `acm setup`. Setup adds the `claude` and `codex` functions to the PowerShell profile. Windows PowerShell runs no profile until scripts are allowed, so setup offers to set the RemoteSigned policy for your user. Open a new PowerShell window and type `claude`.
+`install.ps1` copies acm to `~\.local\bin` with an `acm.cmd` beside it, wraps the statusline, builds the tray app, and runs `acm setup`. Setup adds the `claude` and `codex` functions to the PowerShell profile. Windows PowerShell runs no profile until scripts are allowed, so setup offers to set the RemoteSigned policy for your user. Open a new PowerShell window and type `claude`.
+
+The tray app is the Windows form of the menu bar app: an icon in the notification area that opens the account window, and the floating widget. `install.ps1` builds it with the C# compiler that comes with Windows, so there is nothing more to install. It goes to `~\.local\share\acm\ACM.exe`, shows as ACM in the Start Menu, and starts right away. Windows puts a new icon behind the `^` arrow of the notification area. Drag it onto the taskbar to keep it in view. `.\install.ps1 -NoApp` installs without it. [Menu bar and widget](docs/app.md#on-windows-the-app-sits-in-the-notification-area) says how it differs from the macOS app.
 
 These do not work on native Windows yet. Use WSL 2 for them.
 
@@ -46,7 +48,6 @@ These do not work on native Windows yet. Use WSL 2 for them.
 - Moving a session to another account at its limit. `acm resume` continues it on another account
 - IDE plugins going through acm
 - Antigravity usage
-- The menu bar app. `acm status` shows the same accounts
 
 Folders in the account folders are linked with junctions. A file such as `settings.json` needs a symbolic link, which Windows allows only with Developer Mode on (Settings > System > For developers). Without it, acm reports each file it could not link. To remove an account folder, use Explorer or `cmd /c rmdir /s /q`. In Windows PowerShell, `Remove-Item -Recurse` may follow a junction and delete the shared files.
 
@@ -112,7 +113,7 @@ acm depends on undocumented Claude Code behavior such as the output format of `/
 
 ```bash
 acm doctor              # check the Claude Code behavior acm relies on
-acm upgrade             # git pull the installed repository and rerun install.sh
+acm upgrade             # git pull the installed repository and rerun install.sh, or install.ps1 on Windows
 ```
 
 ## Undoing and uninstalling
@@ -122,7 +123,7 @@ acm setup --undo           # revert the shell lines and the IDE plugin settings
 ./install.sh --uninstall   # also restore the statusline and remove the CLI and the app
 ```
 
-On Windows, `.\install.ps1 -Uninstall` reverts the PowerShell profile lines and the statusline and removes the CLI.
+On Windows, `.\install.ps1 -Uninstall` reverts the PowerShell profile lines and the statusline, quits the tray app, and removes the CLI, the app, its Start Menu entry, and its launch at login.
 
 Both keep the account folders and `~/.acm`. They hold login data, so deleting them is your call.
 
@@ -143,7 +144,7 @@ Both keep the account folders and `~/.acm`. They hold login data, so deleting th
 | [Accounts](docs/accounts.md) | Account folder layout, the shared folder, login token refresh, Codex accounts |
 | [Account selection and usage](docs/selection.md) | Selection rules and environment variables, usage collection, Ultra accounts, Codex usage, Antigravity usage |
 | [Artifact collection and screen control](docs/publisher.md) | The publisher session and its scope, primary account headroom, screen control through Aside Browser |
-| [Menu bar and widget](docs/app.md) | Per-tool account cards in the menu bar window, the floating widget |
+| [Menu bar and widget](docs/app.md) | Per-tool account cards in the menu bar window, the floating widget, and the tray app on Windows |
 | [Using acm with Orca](docs/orca.md) | Starting Orca's sessions through acm, reaching them from a phone, where Orca puts new worktrees, what works and what is still to check |
 | [How acm differs from similar tools](docs/comparison.md) | What sets acm apart, and a comparison with claude-swap, CCS account pools, claude-limits, and Orca's account switcher |
 | [Platform support plan](docs/platforms.md) | What Linux, Claude Desktop, and Windows support needs, in that order |
@@ -156,6 +157,7 @@ Both keep the account folders and `~/.acm`. They hold login data, so deleting th
 | `bin/acm` | The CLI. Uses only the Python 3.9 standard library |
 | `bin/acm-statusline` | Statusline wrapper. Records usage, then runs your original statusline. Windows uses `acm statusline`, the same wrapper in Python |
 | `app/` | SwiftUI sources of the menu bar app and `build.sh`. Built for macOS 14 or later on Apple silicon. It is ad-hoc signed, so it runs only on the Mac that built it |
+| `app/windows/` | C# sources of the Windows tray app and `build.ps1`. Built on the machine that installs it, with the compiler in .NET Framework 4. `sample-status.json` is a made-up status the app can draw into pictures |
 | `docs/` | Detailed docs per feature and the logo `logo.svg`. `docs/readme/` holds the README image, the social preview, and the script that draws them |
 | `tests/` | Tests that run in a fake home folder. `python3 -m unittest discover -s tests` |
 | `install.sh`, `install.ps1` | Install and uninstall, on macOS and Linux and on Windows |

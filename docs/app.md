@@ -1,6 +1,6 @@
 # Menu bar and widget
 
-This doc covers what the menu bar app and the floating widget show. `install.sh` builds the app and puts it in `/Applications/ACM.app`.
+This doc covers what the menu bar app and the floating widget show. `install.sh` builds the app and puts it in `/Applications/ACM.app`. Windows has the same window and widget as a tray app, and [the last section](#on-windows-the-app-sits-in-the-notification-area) says where it differs.
 
 ## The menu bar shows only the logo
 
@@ -31,3 +31,22 @@ A one-line header holds the column names `5h Reset Week Reset`. Each account get
 The app only calls `acm status --json` every 30 seconds. It never reads usage itself. If an account is due for a poll, acm starts the `/usage` or `codex app-server` poll in the background, and the app gets the new values on the next call. If acm does not finish within 60 seconds, the app cuts it off, dims the last values, and waits for the next call. The menu bar app does not inherit the shell's PATH, so it adds `~/.local/bin` and `/opt/homebrew/bin` to PATH before calling acm. If you changed only the app, rebuild it with `app/build.sh`.
 
 The refresh button in the menu bar window and Refresh in the widget's right-click menu call `acm status --json --poll`. acm then reads usage for every account and answers when the reads are done, so the window shows current values. This takes a few seconds, and the button shows an hourglass until the answer comes. acm does not read an account again within 60 seconds of its last read, because the usage API limits how often it can be asked. The app waits up to 120 seconds for this call.
+
+## On Windows the app sits in the notification area
+
+`install.ps1` builds the tray app from `app/windows` and puts it in `~\.local\share\acm\ACM.exe`, with an entry named ACM in the Start Menu. The build uses the C# compiler that comes with .NET Framework 4, which Windows 10 and 11 have, so nothing more is installed. The app is not signed. It is built on the machine that runs it, as the macOS app is.
+
+The icon in the notification area is the acm logo. Click it to open the window, and click anywhere else or press Esc to close it. Right-click it for Open, Refresh, Floating widget, and Quit. Windows puts a new icon behind the `^` arrow, so drag it onto the taskbar to keep it in view. Starting ACM from the Start Menu while it runs opens the window of the running app.
+
+The window and the widget show what the sections above describe, with these differences:
+
+- The tool logos are symbols the app draws. It does not borrow the icons of installed apps.
+- The session list has no folder, because acm does not report a session's folder on Windows. A session started without acm shows `?` for its account, for the reason given in [Platforms](platforms.md).
+- "New Session…" asks for a folder, then opens a PowerShell window there and types `claude` or `codex`. It uses PowerShell 7 if it is installed. The window loads the functions from `acm shell-init --powershell` itself, so it works even when the profile is not set up.
+- "Launch at login" writes a value named `ACM` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+- The widget stays on top of other windows and out of Alt+Tab. Until you drag it, it keeps to the bottom right corner of the main screen, above the taskbar, because the top right corner is where a maximized window has its buttons. Its place, whether it is on, and the tools it shows are kept in `~\.acm\tray-app.json`.
+- There is no Antigravity box, because acm does not read Antigravity usage on Windows.
+
+The app calls acm the same way, through `~\.local\bin\acm.cmd`, with `~\.local\bin` added to PATH. `install.ps1` starts it through Explorer, as the Start Menu does, so it does not keep the environment of the window that ran the install. `install.ps1` and `acm upgrade` quit the running app before they replace it and start the new one after.
+
+If you changed only the app, `app\windows\build.ps1 -OutDir <folder>` builds `ACM.exe` into a folder of your choice without installing it. `ACM.exe --render app\windows\sample-status.json <folder>` draws the window and the widget from that made-up status into `panel.png` and `widget.png`, without running acm, and `--dark` at the end draws the dark window. What has been checked on a real machine, and what has not, is in [Platforms](platforms.md).

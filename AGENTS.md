@@ -12,6 +12,7 @@ acm writes to your home folder, your shell rc file, Claude Code settings, and `/
 - Never run `./install.sh --uninstall` in a fake home. It quits the running ACM app and deletes `/Applications/ACM.app` whatever `HOME` is. Delete the fake home folder instead.
 - To try `acm upgrade`, clone this repository into a temporary folder, reset the clone to an older commit, install from it, and run `acm upgrade`. The clone's origin is your local repository, so the pull behaves like a real one.
 - `ps` still sees your real processes in a fake home, so session counts there include your own sessions.
+- On Windows, leave `install.ps1` in a fake home to CI. PowerShell may name your real Documents folder whatever `USERPROFILE` says, so setup there can edit your real profile. To try the tray app, build it into a folder of your own with `app\windows\build.ps1 -OutDir <folder>` and draw the sample with `ACM.exe --render`. A copy started from that folder runs beside the installed app with its own tray icon, and its `--quit` stops only that copy.
 
 Do not edit your real `~/.claude/settings.json`, `~/.codex`, or `~/.acm` to experiment. Do not read, print, or copy login tokens, keychain items, or credential files, even while debugging.
 

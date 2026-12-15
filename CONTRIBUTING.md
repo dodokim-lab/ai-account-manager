@@ -15,6 +15,13 @@ python3 -m unittest discover -s tests
 swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 -o /tmp/ACM app/Sources/*.swift
 ```
 
+On Windows, run the two Python lines with `python`, then build the tray app into a folder of its own and have it draw the sample status. Look at the two pictures it writes.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File app\windows\build.ps1 -OutDir $env:TEMP\acm-app
+& $env:TEMP\acm-app\ACM.exe --render app\windows\sample-status.json $env:TEMP\acm-app\pictures
+```
+
 The tests run in a fake home folder with fake `claude` and `codex` commands, so they do not touch your accounts. To try an install by hand without touching your real setup, run `./install.sh --no-app` with `HOME` set to an empty folder. `app/build.sh` always installs into `/Applications/ACM.app`, so it replaces the app you use.
 
 In the pull request description, say what you changed and why in a line or two. If the change depends on how Claude Code or Codex CLI behaves, add the version you checked it with.
@@ -22,6 +29,7 @@ In the pull request description, say what you changed and why in a line or two. 
 ## Keep these the same
 
 - `bin/acm` uses only the Python 3.9 standard library. Do not add packages.
+- The Windows tray app in `app/windows` builds with the C# 5 compiler in .NET Framework 4 and uses only the libraries of that framework. Newer syntax, such as `$""` strings and `?.`, does not compile there. Do not add packages.
 - Code, comments, CLI messages, docs, and commit messages are in English. `README.ko.md` is the only Korean file. If you change `README.md`, change it too, or say in the pull request that it needs a Korean update.
 - acm never reads, copies, or sends login tokens. Usage comes from the statusline, `claude -p /usage`, and `codex app-server`. Pull requests that read the keychain or call private APIs with a token are not accepted.
 - When behavior changes, update `acm help`, the comments at the top of `install.sh`, the `acm setup` questions, and the docs in the same pull request.
