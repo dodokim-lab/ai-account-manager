@@ -657,7 +657,7 @@ TOKEN_REFRESH_RECHECK = 90.0
 # Values a claude session leaves in its child processes, plus acm's account markers. If passed on to a background claude, they
 # keep pointing at the launching session's socket and session ID, and after that session ends, at a socket that no longer exists
 SESSION_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_ENTRYPOINT",
-               "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID",
+               "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_SESSION_ID",
                "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
                "ACM_ACCOUNT", "ACM_LABEL", "ACM_ROLE", "ACM_CODEX_ACCOUNT", "ACM_PARENT")
 SESSION_ENV_PREFIXES = ("CLAUDE_CODE_SESSION_", "CLAUDE_CODE_MESSAGING_")
