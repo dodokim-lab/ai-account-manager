@@ -88,7 +88,9 @@ PER_ACCOUNT = {
 # Each account runs its own background agent daemon, and its files such as daemon.lock and daemon.status.json point to that
 # account's pid and auth. Linking them would make another account's session use that daemon. Claude Code adds new daemon files
 # without notice (2.1.318 added daemon.lock and daemon.status.json), so everything named daemon* stays per account
-PER_ACCOUNT_PREFIXES = (".claude.json", "daemon")
+# The lock Claude Code takes while it refreshes a login belongs to one account too. A link to it could make accounts wait on each
+# other's lock, and once the lock is released the link points nowhere
+PER_ACCOUNT_PREFIXES = (".claude.json", "daemon", ".oauth_refresh.lock")
 
 
 def per_account(entry):
@@ -1984,6 +1986,14 @@ def sync_links(name, acc, fix=False):
         return []
     os.makedirs(d, mode=0o700, exist_ok=True)
     problems = []
+    # Links made before an entry was kept per account. Only the link goes, and the shared file may be gone already
+    for entry in sorted(os.listdir(d)):
+        dst = os.path.join(d, entry)
+        if per_account(entry) and is_link(dst) and same_path(read_link(dst), os.path.join(SHARED, entry)):
+            try:
+                os.unlink(dst)
+            except OSError as e:
+                problems.append(f"{name}: could not remove the old link {entry} ({e})")
     for entry in sorted(os.listdir(SHARED)):
         if per_account(entry):
             continue

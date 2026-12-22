@@ -713,6 +713,23 @@ class SharedFolders(AcmCase):
             self.assertFalse(os.path.lexists(os.path.join(cl2["dir"], entry)), entry)
         self.assertTrue(self.acm.is_link(os.path.join(cl2["dir"], "settings.json")))
 
+    def test_login_refresh_locks_stay_per_account_and_old_links_go(self):
+        self.accounts(["cl1", "cl2"])
+        shared, d = os.path.join(self.home, ".claude"), os.path.join(self.home, ".claude-cl2")
+        os.makedirs(d, exist_ok=True)
+        kept, gone, own = ".oauth_refresh.lock.owner.tmp.1a2b", ".oauth_refresh.lock", ".oauth_refresh.lock.owner"
+        with open(os.path.join(shared, kept), "w") as f:
+            f.write("shared")
+        with open(os.path.join(d, own), "w") as f:
+            f.write("own")
+        for entry in (kept, gone):  # the second one points to a lock that was released
+            os.symlink(os.path.join(shared, entry), os.path.join(d, entry))
+        self.assertEqual(self.acm.sync_links("cl2", {"dir": d}), [])
+        for entry in (kept, gone):
+            self.assertFalse(os.path.lexists(os.path.join(d, entry)), entry)
+        self.assertTrue(os.path.exists(os.path.join(shared, kept)))
+        self.assertTrue(os.path.exists(os.path.join(d, own)))
+
 
 class StatuslinePython(StatuslineWrapper):
     """acm statusline, which Windows uses, gives the same output as the shell wrapper. It needs no jq.
