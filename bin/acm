@@ -5197,7 +5197,10 @@ def doctor_env(run):
     if not os.environ.get("CLAUDECODE"):
         run.skip("not inside a claude session, so the session environment was skipped")
         return
-    known = set(session_env_keys(os.environ))
+    # Variables the user set in settings.json reach every session, so they are not tied to this one
+    settings = read_json(os.path.join(SHARED, "settings.json"))
+    own = settings.get("env") if isinstance(settings, dict) else None
+    known = set(session_env_keys(os.environ)) | set(own if isinstance(own, dict) else ())
     unknown = sorted(k for k in os.environ if k.startswith("CLAUDE_CODE_") and k not in known
                      and any(h in k for h in SESSION_HINTS))
     if unknown:

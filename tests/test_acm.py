@@ -730,6 +730,25 @@ class SharedFolders(AcmCase):
         self.assertTrue(os.path.exists(os.path.join(shared, kept)))
         self.assertTrue(os.path.exists(os.path.join(d, own)))
 
+    def test_doctor_reports_session_variables_but_not_ones_set_in_settings(self):
+        self.acm.save_json(os.path.join(self.home, ".claude", "settings.json"),
+                           {"env": {"CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION": "5"}})
+        env = {"CLAUDECODE": "1", "CLAUDE_CODE_CHILD_NOTES_DIR": "/x", "CLAUDE_CODE_MAX_WEB_SEARCHES_PER_SESSION": "5"}
+        real = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(real)))
+        os.environ.clear()
+        os.environ.update(env)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.acm.doctor_env(self.acm.SetupRun("check"))
+        self.assertIn("all session environment variables", out.getvalue())
+        os.environ["CLAUDE_CODE_NEW_SESSION_THING"] = "x"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.acm.doctor_env(self.acm.SetupRun("check"))
+        self.assertIn("CLAUDE_CODE_NEW_SESSION_THING", out.getvalue())
+        self.assertNotIn("MAX_WEB_SEARCHES", out.getvalue())
+
 
 class StatuslinePython(StatuslineWrapper):
     """acm statusline, which Windows uses, gives the same output as the shell wrapper. It needs no jq.
