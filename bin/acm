@@ -4080,6 +4080,8 @@ HANDOFF_LEFT_KEEP = 30 * 60
 # Options that take several values eat the arguments after them, so the prompt goes before the carried options
 CARRY_VALUE = ("--model", "--permission-mode", "--settings", "--setting-sources", "--agent", "--agents", "--fallback-model",
                "--append-system-prompt", "--system-prompt", "--effort")
+# Options whose value is a file path. The session reopens in its own folder, so the path is carried as an absolute path
+CARRY_FILE = ("--append-system-prompt-file", "--system-prompt-file")
 CARRY_MANY = ("--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--mcp-config",
               "--plugin-dir")
 CARRY_FLAG = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--strict-mcp-config", "--verbose",
@@ -4095,6 +4097,11 @@ def carried_args(argv):
         flag = a.split("=", 1)[0]
         if "=" in a and flag in CARRY_VALUE + CARRY_MANY:
             out.append(a)
+        elif "=" in a and flag in CARRY_FILE:
+            out.append(f"{flag}={os.path.abspath(a.split('=', 1)[1])}")
+        elif a in CARRY_FILE and i + 1 < len(argv):
+            out += [a, os.path.abspath(argv[i + 1])]
+            i += 1
         elif a in CARRY_FLAG:
             out.append(a)
         elif a in CARRY_VALUE and i + 1 < len(argv):
@@ -4107,6 +4114,25 @@ def carried_args(argv):
             out += argv[i:j]
             i = j - 1
         i += 1
+    return out
+
+
+def without_missing_files(rest):
+    """Drop prompt files that were deleted while the session ran. claude does not start when one is missing, so the closed
+    session could not be reopened."""
+    out, i = [], 0
+    while i < len(rest):
+        flag, eq, path = rest[i].partition("=")
+        size = 1
+        if flag in CARRY_FILE:
+            if not eq:
+                path, size = rest[i + 1], 2
+            if not os.path.isfile(path):
+                info(f"{path} no longer exists, so the session continues without {flag}")
+                i += size
+                continue
+        out += rest[i:i + size]
+        i += size
     return out
 
 
@@ -4255,7 +4281,7 @@ def supervise(data, name, command, env, carried):
         cwd = rec.get("cwd")
         if cwd and os.path.isdir(cwd):
             os.chdir(cwd)
-        continue_session(data, rec, target, why, carried, prompt=HANDOFF_PROMPT)
+        continue_session(data, rec, target, why, without_missing_files(carried), prompt=HANDOFF_PROMPT)
     except Exception as e:
         info(f"Could not continue the session ({type(e).__name__}: {e}). Continue it with acm resume {rec['session_id'][:8]}")
         return code

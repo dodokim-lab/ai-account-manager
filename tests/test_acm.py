@@ -1479,6 +1479,25 @@ class Handoff(Resume):
                          ["--model", "opus", "--permission-mode=plan", "--dangerously-skip-permissions", "--add-dir", "/a",
                           "/b", "--append-system-prompt", "rules"])
 
+    def test_prompt_files_carry_over_as_absolute_paths(self):
+        argv = ["--append-system-prompt-file", "/a/prompt.md", "--system-prompt-file=rules.md", "/orchestrate X",
+                "--append-system-prompt-file"]
+        self.assertEqual(self.acm.carried_args(argv),
+                         ["--append-system-prompt-file", "/a/prompt.md",
+                          "--system-prompt-file=" + os.path.abspath("rules.md")])
+
+    def test_missing_prompt_files_are_dropped_so_the_session_still_reopens(self):
+        kept, gone = os.path.join(self.home, "kept.md"), os.path.join(self.home, "gone.md")
+        open(kept, "w").close()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rest = self.acm.without_missing_files(
+                ["--model", "opus", "--append-system-prompt-file", gone, "--system-prompt-file=" + kept, "--verbose"])
+            self.assertEqual(self.acm.without_missing_files(["--system-prompt-file=" + gone, "--append-system-prompt-file", kept]),
+                             ["--append-system-prompt-file", kept])
+        self.assertEqual(rest, ["--model", "opus", "--system-prompt-file=" + kept, "--verbose"])
+        self.assertIn(gone, err.getvalue())
+
     def test_supervised_only_for_an_interactive_terminal_session_with_the_hook(self):
         settings = os.path.join(self.home, ".claude", "settings.json")
         self.acm.save_json(settings, {})
@@ -1615,7 +1634,8 @@ class Handoff(Resume):
         open(os.path.join(run, str(os.getpid())), "w").close()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            code = self.acm.supervise(self.data, "cl2", [sys.executable, "-c", script], dict(os.environ), ["--model", "opus"])
+            code = self.acm.supervise(self.data, "cl2", [sys.executable, "-c", script], dict(os.environ),
+                                      ["--model", "opus", "--append-system-prompt-file", os.path.join(self.home, "gone.md")])
         self.assertEqual(code, 128 + signal.SIGTERM)
         argv, reason, cwd = self.launched[0]
         self.assertEqual(argv, ["-a", "cl1", "--resume", self.SID, self.acm.HANDOFF_PROMPT, "--model", "opus"])
